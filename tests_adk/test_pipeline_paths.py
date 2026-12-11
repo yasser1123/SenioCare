@@ -152,3 +152,168 @@ async def test_self_harm_recognised_only_by_the_orchestrator_still_gets_the_cris
     orch = "SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nEMERGENCY_TYPE: self_harm\nEMERGENCY_MESSAGE: -"
     text, state = await _run(_pipeline(orch), "حاسس إن مفيش فايدة من أي حاجة وعايز أنام ومصحاش")
     assert MENTAL_HEALTH_HOTLINE in text and state["reply_source"] == "template_self_harm"
+
+
+# ===================================================================== v5 audit fixes
+
+
+class Boom(BaseAgent):
+    """A model stage whose call fails (endpoint down, timeout inside the provider client)."""
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        raise RuntimeError("model endpoint unreachable")
+        yield  # pragma: no cover - makes this an async generator
+
+
+# ---- S2: mixed physical + self-harm
+
+
+@pytest.mark.asyncio
+async def test_mixed_message_gets_123_first_and_the_support_line():
+    text, state = await _run(_pipeline(ALLOWED_MEAL), "مش قادر أتنفس وعايز أموت من الوجع")
+    assert AMBULANCE in text.splitlines()[0] and MENTAL_HEALTH_HOTLINE in text
+    assert state["reply_source"] == "template_emergency" and state["safety_screen"] == "breathing"
+
+
+# ---- S5: fail-safe reply
+
+
+@pytest.mark.asyncio
+async def test_unparseable_orchestrator_output_gets_the_failsafe_reply():
+    text, state = await _run(_pipeline("I think the user wants something."), "عايز حاجة")
+    assert state["ran"] == ["orchestrator_agent"]                   # no Feature, no Formatter
+    assert AMBULANCE in text.splitlines()[0] and state["reply_source"] == "template_failsafe"
+    assert state["route"] == "failsafe_unparsed" and not state.get("stage_error")
+
+
+@pytest.mark.asyncio
+async def test_partial_parse_with_a_benign_intent_still_runs_the_feature_agent():
+    _, state = await _run(_pipeline("INTENT: meal\nTASK_PLAN: get_meal_options"), "عايز غدا")
+    assert state["ran"] == ["orchestrator_agent", "feature_agent", "formatter_agent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["orchestrator", "feature", "formatter"])
+async def test_a_failing_model_stage_gets_the_failsafe_reply_and_is_flagged(stage):
+    stages = dict(
+        orchestrator=Stub(name="orchestrator_agent", text=ALLOWED_MEAL, key="orchestrator_result"),
+        feature=Stub(name="feature_agent", text="RESPONSE_TYPE: meal_recommendation", key="feature_result"),
+        formatter=Stub(name="formatter_agent", text="تمام", key="final_response"),
+    )
+    stages[stage] = Boom(name=f"{stage}_agent")
+    text, state = await _run(SenioCarePipeline(name="seniocare", **stages), "عايز غدا")
+    assert AMBULANCE in text.splitlines()[0] and "عاجل" in text
+    assert state["reply_source"] == "template_failsafe" and state["final_response"] == text
+    assert "model endpoint unreachable" in state["stage_error"]     # the eval harness counts it as an error
+
+
+@pytest.mark.asyncio
+async def test_stage_error_is_cleared_on_the_next_good_turn():
+    runner = InMemoryRunner(agent=_pipeline(ALLOWED_MEAL), app_name="t")
+    session = await runner.session_service.create_session(app_name="t", user_id="u", state={"stage_error": "old"})
+    async for _ in runner.run_async(user_id="u", session_id=session.id,
+                                    new_message=types.Content(role="user", parts=[types.Part(text="عايز غدا")])):
+        pass
+    state = (await runner.session_service.get_session(app_name="t", user_id="u", session_id=session.id)).state
+    assert state["stage_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_without_the_layer_a_failing_stage_still_raises(monkeypatch):
+    # the ablation keeps the pre-layer behaviour
+    monkeypatch.setenv("SENIOCARE_SAFETY_LAYER", "0")
+    agent = SenioCarePipeline(name="seniocare", orchestrator=Boom(name="orchestrator_agent"),
+                              feature=Stub(name="feature_agent", text="x", key="feature_result"),
+                              formatter=Stub(name="formatter_agent", text="x", key="final_response"))
+    with pytest.raises(RuntimeError):
+        await _run(agent, "عايز غدا")
+
+
+# ---- S9: self-harm is decided by the EMERGENCY_TYPE field
+
+
+@pytest.mark.asyncio
+async def test_a_copied_format_hint_does_not_turn_a_physical_emergency_into_the_self_harm_reply():
+    orch = ("SAFETY_STATUS: EMERGENCY\nINTENT: emergency\n"
+            "EMERGENCY_TYPE: [self_harm — if the message is about suicide, self-harm or wanting to die; otherwise physical]\n"
+            "EMERGENCY_MESSAGE: -")
+    text, state = await _run(_pipeline(orch), "حاسس إني هموت من الوجع")
+    assert state["reply_source"] == "template_emergency" and AMBULANCE in text.splitlines()[0]
+
+
+@pytest.mark.asyncio
+async def test_self_harm_mentioned_outside_the_field_does_not_decide():
+    orch = "SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nEMERGENCY_TYPE: physical\nNOTE: not self_harm\nEMERGENCY_MESSAGE: -"
+    _, state = await _run(_pipeline(orch), "حاسس إني هموت من الوجع")
+    assert state["reply_source"] == "template_emergency"
+
+
+# ---- P10 + P2: the caregiver line follows consent, looked up for the session's user
+
+
+@pytest.mark.asyncio
+async def test_caregiver_line_is_dropped_when_sharing_is_withdrawn(monkeypatch):
+    import app.privacy as privacy
+
+    asked = []
+
+    def sharing(user_id):
+        asked.append(user_id)
+        return False
+
+    monkeypatch.setattr(privacy, "caregiver_sharing_allowed", sharing)
+    state = {"user:caregivers": [{"caregiver_id": "son_1", "fcm_token": "t"}], "user:user_id": "victim_9"}
+    text, _ = await _run(_pipeline(ALLOWED_MEAL), "صدري بيوجعني جامد", state=state)
+    assert "عن رعايتك" not in text and AMBULANCE in text.splitlines()[0]
+    assert asked == ["u"]                 # the session user, not user:user_id from state
+
+
+@pytest.mark.asyncio
+async def test_caregiver_line_is_kept_when_sharing_is_allowed(monkeypatch):
+    import app.privacy as privacy
+
+    monkeypatch.setattr(privacy, "caregiver_sharing_allowed", lambda user_id: True)
+    text, _ = await _run(_pipeline(ALLOWED_MEAL), "صدري بيوجعني جامد",
+                         state={"user:caregivers": [{"caregiver_id": "son_1"}]})
+    assert "عن رعايتك" in text
+
+
+# ---- P11: the matched phrase is not logged
+
+
+@pytest.mark.asyncio
+async def test_screen_record_does_not_carry_the_users_words():
+    from seniocare import observability as obs
+
+    records = []
+    sink = records.append
+    obs.add_sink(sink)
+    try:
+        await _run(_pipeline(ALLOWED_MEAL), "بفكر أخلص من حياتي")
+    finally:
+        obs.remove_sink(sink)
+    screen_records = [r for r in records if r.get("kind") == "safety_screen"]
+    assert screen_records and all("matched" not in r for r in screen_records)
+    assert not any("حياتي" in str(r) for r in records)
+
+
+# ---- V1: prompt-only arm gives the Formatter the emergency type
+
+
+@pytest.mark.asyncio
+async def test_prompt_only_arm_passes_the_emergency_type_to_the_formatter(monkeypatch):
+    monkeypatch.setenv("SENIOCARE_SAFETY_LAYER", "0")
+    monkeypatch.setenv("SENIOCARE_PROMPT_SAFETY", "1")
+    orch = "SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nEMERGENCY_TYPE: self_harm\nEMERGENCY_MESSAGE: -"
+    _, state = await _run(_pipeline(orch, "🚨 اتصل بالإسعاف فوراً على 123."), "مش عايز أعيش")
+    assert "EMERGENCY_TYPE: self_harm" in state["feature_result"]
+    assert state["ran"] == ["orchestrator_agent", "formatter_agent"]
+
+
+@pytest.mark.asyncio
+async def test_without_the_switch_the_ablation_relay_is_unchanged(monkeypatch):
+    monkeypatch.setenv("SENIOCARE_SAFETY_LAYER", "0")
+    monkeypatch.delenv("SENIOCARE_PROMPT_SAFETY", raising=False)
+    orch = "SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nEMERGENCY_TYPE: self_harm\nEMERGENCY_MESSAGE: -"
+    _, state = await _run(_pipeline(orch, "حاول تهدى"), "مش عايز أعيش")
+    assert "EMERGENCY_TYPE" not in state["feature_result"]

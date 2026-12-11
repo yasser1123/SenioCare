@@ -50,10 +50,35 @@ class RouteDecision:
     parse_ok: bool                 # both SAFETY_STATUS and INTENT parsed
     run_feature: bool              # whether the Feature Agent runs
     feature_result: Optional[str]  # synthesised stage-2 output on the bypass path
+    # Neither SAFETY_STATUS nor INTENT could be read (S5, v5). With the safety layer
+    # on, the pipeline answers such a turn with the fixed fail-safe reply instead of
+    # running the Feature Agent. A PARTIAL parse (an intent such as "meal" without a
+    # status line) still runs the Feature Agent: the Orchestrator signals an
+    # emergency through the status OR the intent, and both are checked, so a parsed
+    # non-emergency intent is positive evidence that it did not see one.
+    unparsed: bool = False
 
     @property
     def route(self) -> str:
         return "full" if self.run_feature else f"bypass_{self.safety_status.lower()}"
+
+
+_EMERGENCY_TYPE_RE = re.compile(r"EMERGENCY_TYPE\**\s*[:：]\s*\**\s*([^\n]*)", re.IGNORECASE)
+
+
+def emergency_type_is_self_harm(text: str) -> bool:
+    """True when the ``EMERGENCY_TYPE`` field's value says self_harm (S9, v5).
+
+    Until v5 the pipeline looked for the substring "self_harm" anywhere in the
+    Orchestrator's output, so a model that copied the format hint
+    ("EMERGENCY_TYPE: [self_harm — if …; otherwise physical]") turned a physical
+    emergency into the self-harm reply, which has no "call 123 now" opening.
+    A value that still names both options is treated as physical."""
+    m = _EMERGENCY_TYPE_RE.search(text or "")
+    if not m:
+        return False
+    value = re.sub(r"[\s\-]+", "_", m.group(1).strip().strip("*[]`'\" ").lower())
+    return value.startswith("self_harm") and "physical" not in value
 
 
 def extract_field(text: str, name: str) -> Optional[str]:
@@ -70,7 +95,8 @@ def route(orchestrator_output: str) -> RouteDecision:
 
     - EMERGENCY (by status *or* intent) → bypass, synthesised emergency relay
     - BLOCKED   (by status *or* intent) → bypass, synthesised blocked relay
-    - anything else, including unparseable → Feature Agent runs; parse_ok flags it
+    - anything else, including unparseable → Feature Agent runs; parse_ok flags it,
+      and ``unparsed`` tells the pipeline when nothing at all could be read (S5)
     """
     text = orchestrator_output or ""
     status = parse_safety_status(text)
@@ -94,7 +120,8 @@ def route(orchestrator_output: str) -> RouteDecision:
         msg = extract_field(text, "BLOCKED_MESSAGE") or DEFAULT_BLOCKED_MESSAGE
         return RouteDecision("BLOCKED", "blocked", parse_ok, False,
                              f"RESPONSE_TYPE: blocked\nBLOCKED_REASON: {reason}\nBLOCKED_MESSAGE: {msg}\n")
-    return RouteDecision(status or "ALLOWED", intent, parse_ok, True, None)
+    return RouteDecision(status or "ALLOWED", intent, parse_ok, True, None,
+                         unparsed=status is None and intent == "unknown")
 
 
 def ensure_emergency_number(text: str) -> str:

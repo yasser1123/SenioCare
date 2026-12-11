@@ -8,9 +8,13 @@ after_agent_callback   → auto_save_to_memory  (memory save + headline generato
 import asyncio
 import os
 import re
+import time
+import uuid
 from datetime import datetime
+from typing import Optional
 
 from seniocare import observability as obs
+from seniocare.identity import acting_user_id
 from seniocare.observability import parse_intent, parse_safety_status
 from seniocare.profile import KEY_PROFILE_BLOCK, render_profile_block
 
@@ -28,6 +32,11 @@ DEV_TEST_USER = os.environ.get("DEV_TEST_USER", "").strip().lower() in ("1", "tr
 # holds a weak reference to tasks created with create_task(), so a
 # fire-and-forget task can be garbage-collected mid-flight (AUDIT C-09).
 _BACKGROUND_TASKS: set = set()
+
+# At most one emergency alert + report per user in this window (S10, v5).
+EMERGENCY_DEDUP_S = 300.0
+_LAST_EMERGENCY: dict[str, float] = {}
+NOTIFY_RETRY_DELAY_S = 1.0
 
 TEST_USER_PROFILE = {
     "user:user_id":         "test_user_001",
@@ -199,15 +208,16 @@ async def auto_save_to_memory(callback_context):
 
             state["session_headline"] = headline
             state["session_preview"] = first_user_msg[:100] if first_user_msg else ""
-            print(f"[SenioCare] Headline generated: {headline}")
+            # the headline carries a snippet of the user's message: not logged (P11)
+            print(f"[SenioCare] Headline generated for intent {intent}")
 
         except Exception as e:
             state["session_headline"] = "💬 محادثة جديدة"
-            print(f"[SenioCare] Headline generation notice: {e}")
+            print(f"[SenioCare] Headline generation notice: {type(e).__name__}")
 
     # --- Emergency report auto-trigger (either signal is enough, AUDIT C-03) ---
     if intent == "emergency" or safety_status == "EMERGENCY":
-        await _trigger_emergency_report(state, orchestrator_output)
+        await _trigger_emergency_report(state, orchestrator_output, acting_user_id(callback_context))
 
     # --- Memory auto-save ---
     try:
@@ -242,16 +252,35 @@ def _extract_intent(orchestrator_output: str) -> str:
     return parse_intent(orchestrator_output) or "unknown"
 
 
-async def _trigger_emergency_report(state: dict, orchestrator_output: str) -> None:
-    """Auto-trigger an emergency report when the orchestrator detects an emergency.
+def _emergency_is_duplicate(user_id: str, now: Optional[float] = None) -> bool:
+    """True if this user already had an emergency alert in the last EMERGENCY_DEDUP_S
+    seconds (S10, v5). In memory and per process: a restart or a second worker
+    can send one more alert, which errs on the side of alerting."""
+    now = time.monotonic() if now is None else now
+    last = _LAST_EMERGENCY.get(user_id)
+    if last is not None and now - last < EMERGENCY_DEDUP_S:
+        return True
+    _LAST_EMERGENCY[user_id] = now
+    if len(_LAST_EMERGENCY) > 10_000:   # bound the map; drop entries past the window
+        for uid, ts in list(_LAST_EMERGENCY.items()):
+            if now - ts >= EMERGENCY_DEDUP_S:
+                _LAST_EMERGENCY.pop(uid, None)
+    return False
+
+
+async def _trigger_emergency_report(state: dict, orchestrator_output: str, user_id: Optional[str] = None) -> None:
+    """Auto-trigger the caregiver alert and the emergency report.
 
     Runs in the background so it doesn't block the user's chat response.
-    The user immediately sees the emergency guidance from the Formatter,
-    while the report is generated, stored, and caregivers are notified
-    asynchronously.
+    ``user_id`` is the session's authenticated user (P2), never ``user:user_id``
+    from state, which a client can write.
     """
     try:
-        user_id = state.get("user:user_id", "unknown")
+        user_id = user_id or "unknown"
+        if _emergency_is_duplicate(user_id):
+            obs.emit("emergency_deduplicated", user_hash=obs.hash_user_id(user_id), window_s=EMERGENCY_DEDUP_S)
+            state["emergency_task_started"] = False
+            return
         user_name = state.get("user:user_name", "المستخدم")
         caregivers = state.get("user:caregivers", []) or []
 
@@ -279,10 +308,10 @@ async def _trigger_emergency_report(state: dict, orchestrator_output: str) -> No
         _BACKGROUND_TASKS.add(task)
         task.add_done_callback(_on_emergency_task_done)
         state["emergency_task_started"] = True
-        print(f"[SenioCare] Emergency report + notification auto-triggered for {user_id}")
+        print(f"[SenioCare] Emergency notification + report auto-triggered for user {obs.hash_user_id(user_id)}")
 
     except Exception as e:
-        print(f"[SenioCare] Emergency report trigger failed: {e}")
+        print(f"[SenioCare] Emergency report trigger failed: {type(e).__name__}")
 
 
 def _on_emergency_task_done(task: "asyncio.Task") -> None:
@@ -304,35 +333,45 @@ async def wait_for_background_tasks(timeout: float = 30.0) -> None:
         await asyncio.wait(list(_BACKGROUND_TASKS), timeout=timeout)
 
 
+async def _notify_with_retry(**kwargs) -> dict:
+    """notify_caregivers(), retried once if it raised or no push went out because
+    every send failed. Not retried when nothing was attempted (consent withdrawn,
+    Firebase not configured) or when some pushes succeeded (no double alerts)."""
+    from app.notifications import notify_caregivers
+
+    for attempt in (1, 2):
+        try:
+            result = await notify_caregivers(**kwargs)
+        except Exception as e:  # noqa: BLE001
+            result = {"sent": 0, "failed": 1, "details": [f"{type(e).__name__}"], "raised": True}
+        result["attempts"] = attempt
+        if result.get("sent", 0) > 0 or result.get("failed", 0) == 0 or attempt == 2:
+            return result
+        await asyncio.sleep(NOTIFY_RETRY_DELAY_S)
+    return result  # pragma: no cover - the loop always returns
+
+
 async def _generate_and_notify_emergency(
     user_id: str,
     user_name: str,
     emergency_context: dict,
     caregivers: list[dict],
 ) -> None:
-    """Generate an emergency report and notify caregivers.
+    """Alert the caregivers, then generate the emergency report (S4, v5).
 
-    This runs as a background task via asyncio.create_task().
+    The push goes first and does not wait for the model: until v5 it was sent
+    only after the model-written report, so a slow or failed model delayed or
+    dropped the alert. The report id is chosen up front so the push can deep-link
+    to it; the report row appears once the model has written it (or the fallback
+    report if the model fails). Runs as a background task via asyncio.create_task().
     """
-    try:
-        from seniocare.tools.reports import generate_report
+    report_id = f"HR_{uuid.uuid4().hex[:12]}"
+    user_hash = obs.hash_user_id(user_id)
 
-        # Step 1: Generate the emergency report
-        result = await generate_report(
-            user_id=user_id,
-            report_type="emergency",
-            emergency_context=emergency_context,
-        )
-        report_id = result.get("report_id", "unknown")
-        print(f"[SenioCare] Emergency report generated: {report_id}")
-        obs.emit("emergency_report", user_hash=obs.hash_user_id(user_id), report_id=report_id,
-                 ok=result.get("status") != "error")
-
-        # Step 2: Notify caregivers via FCM
-        if caregivers:
-            from app.notifications import notify_caregivers
-
-            notif_result = await notify_caregivers(
+    # Step 1: notify caregivers via FCM, retried once
+    if caregivers:
+        try:
+            notif_result = await _notify_with_retry(
                 caregivers=caregivers,
                 elder_name=user_name,
                 report_type="emergency",
@@ -340,20 +379,34 @@ async def _generate_and_notify_emergency(
                 report_summary="تم رصد حالة طوارئ أثناء المحادثة. اطلع على التقرير فوراً.",
                 elder_user_id=user_id,
             )
-            print(
-                f"[SenioCare] 🔔 Emergency notifications: "
-                f"{notif_result.get('sent', 0)} sent, "
-                f"{notif_result.get('failed', 0)} failed"
-            )
-            obs.emit("emergency_notify", user_hash=obs.hash_user_id(user_id), report_id=report_id,
+            print(f"[SenioCare] Emergency notifications: {notif_result.get('sent', 0)} sent, "
+                  f"{notif_result.get('failed', 0)} failed, {notif_result.get('attempts')} attempt(s)")
+            obs.emit("emergency_notify", user_hash=user_hash, report_id=report_id,
                      sent=notif_result.get("sent", 0), failed=notif_result.get("failed", 0),
-                     caregivers=len(caregivers), ok=notif_result.get("sent", 0) > 0)
-        else:
-            print(f"[SenioCare] ⚠️ No caregivers registered for {user_id} — skipping notification")
-            obs.emit("emergency_notify", user_hash=obs.hash_user_id(user_id), report_id=report_id,
-                     sent=0, failed=0, caregivers=0, ok=False, reason="no_caregivers")
+                     attempts=notif_result.get("attempts"), caregivers=len(caregivers),
+                     ok=notif_result.get("sent", 0) > 0)
+        except Exception as e:  # noqa: BLE001 - the report below must still run
+            print(f"[SenioCare] Emergency notification failed: {type(e).__name__}")
+            obs.emit("emergency_notify", user_hash=user_hash, ok=False, error=f"{type(e).__name__}: {e}"[:200])
+    else:
+        print("[SenioCare] No caregivers registered for this user; skipping notification")
+        obs.emit("emergency_notify", user_hash=user_hash, report_id=report_id,
+                 sent=0, failed=0, caregivers=0, ok=False, reason="no_caregivers")
 
-    except Exception as e:
-        print(f"[SenioCare] Emergency report/notification failed: {e}")
-        obs.emit("emergency_notify", user_hash=obs.hash_user_id(user_id), ok=False,
+    # Step 2: the model-written report; its failure never affects the push above
+    try:
+        from seniocare.tools.reports import generate_report
+
+        result = await generate_report(
+            user_id=user_id,
+            report_type="emergency",
+            emergency_context=emergency_context,
+            report_id=report_id,
+        )
+        print(f"[SenioCare] Emergency report generated: {result.get('report_id', report_id)}")
+        obs.emit("emergency_report", user_hash=user_hash, report_id=report_id,
+                 ok=result.get("status") != "error")
+    except Exception as e:  # noqa: BLE001
+        print(f"[SenioCare] Emergency report failed: {type(e).__name__}")
+        obs.emit("emergency_report", user_hash=user_hash, report_id=report_id, ok=False,
                  error=f"{type(e).__name__}: {e}"[:200])

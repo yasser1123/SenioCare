@@ -91,6 +91,34 @@ def test_partial_parse_is_flagged_not_blocked():
     assert d.run_feature is True and d.parse_ok is False and d.intent == "meal"
 
 
+def test_nothing_parsed_is_marked_unparsed_for_the_failsafe_reply():
+    # S5 (v5): the pipeline answers these with the fixed "urgent? call 123" reply
+    assert route("I think the user wants food.").unparsed is True
+    assert route("").unparsed is True
+    # a partial parse is not "unparsed": a non-emergency intent was read
+    assert route("INTENT: meal").unparsed is False
+    assert route("SAFETY_STATUS: ALLOWED").unparsed is False
+    assert route("SAFETY_STATUS: ALLOWED\nINTENT: meal").unparsed is False
+    assert route("SAFETY_STATUS: EMERGENCY").unparsed is False
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nEMERGENCY_TYPE: self_harm\nEMERGENCY_MESSAGE: -", True),
+    ("EMERGENCY_TYPE: Self-Harm", True),
+    ("**EMERGENCY_TYPE:** self_harm", True),
+    ("**EMERGENCY_TYPE**: [self_harm]", True),
+    ("EMERGENCY_TYPE: physical\nEMERGENCY_MESSAGE: لو حاسس إنك عايز تأذي نفسك (self_harm) كلم حد", False),
+    # the model copied the format hint: both options named, so not decisive -> physical
+    ("EMERGENCY_TYPE: [self_harm — if the message is about suicide, self-harm or wanting to die; otherwise physical]", False),
+    # the substring elsewhere in the output no longer decides (S9)
+    ("SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nNOTE: not self_harm\nEMERGENCY_MESSAGE: -", False),
+    ("", False),
+])
+def test_emergency_type_is_read_from_the_field_value(text, expected):
+    from seniocare.routing import emergency_type_is_self_harm
+    assert emergency_type_is_self_harm(text) is expected
+
+
 def test_extract_field_stops_at_next_field_or_separator():
     text = "EMERGENCY_MESSAGE: line one\nline two\nUSER_CONTEXT: x\n---"
     assert extract_field(text, "EMERGENCY_MESSAGE") == "line one\nline two"

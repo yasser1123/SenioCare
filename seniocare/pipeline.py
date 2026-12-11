@@ -14,9 +14,12 @@ This agent decides in code what runs and what the user is shown:
                  │ no hit
                  ▼
             Orchestrator ─► route() ─┬─ EMERGENCY ──────────► fixed emergency reply
+                                     ├─ nothing parsed ──────► fixed fail-safe reply ("urgent? call 123")
                                      ├─ image intent, no image ► "please resend the photo"
                                      ├─ BLOCKED ─────────────► Formatter (blocked relay)
-                                     └─ ALLOWED / unparseable ► Feature ─► Formatter
+                                     └─ ALLOWED / partial parse ► Feature ─► Formatter
+
+    any stage raises ─► fixed fail-safe reply, ``stage_error`` in state
 
 Safety-critical replies are templates (seniocare/safety.py): the model decides
 *that* a message is an emergency, code decides *what is said*. Every Formatter
@@ -25,10 +28,12 @@ to session state (``safety_status``, ``intent``, ``route``,
 ``orchestrator_parse_ok``, ``safety_screen``, ``reply_source``) for the
 emergency trigger, the observability turn record and the eval harness.
 
-Fail-open direction for non-emergencies: if the Orchestrator's output cannot be
-parsed the request proceeds through the Feature Agent and the turn is flagged
-``orchestrator_parse_ok=false``; clear emergencies no longer depend on parsing
-because the screen runs first.
+Parse failures (v5, S5): if NOTHING can be read from the Orchestrator's output
+the user gets the fixed fail-safe reply ("if it is urgent, call 123 now"). A
+partial parse with a non-emergency intent still proceeds through the Feature
+Agent, flagged ``orchestrator_parse_ok=false`` (see RouteDecision.unparsed for
+why that is safe). With SENIOCARE_SAFETY_LAYER=0 the pre-layer behaviour is kept:
+everything unparseable fails open and stage exceptions propagate.
 
 The decision itself lives in seniocare/routing.py (pure, tested).
 """
@@ -43,25 +48,29 @@ from google.adk.events import Event, EventActions
 from google.genai import types
 from typing_extensions import override
 
+import asyncio
 import json
 import os
 
 from seniocare import observability as obs
+from seniocare.identity import acting_user_id
 from seniocare.medcheck import correction_note, unlisted_medications
 from seniocare.profile import medication_names
+from seniocare.prompt_safety import prompt_safety_enabled
 from seniocare.routing import (
     KEY_INTENT,
     KEY_PARSE_OK,
     KEY_ROUTE,
     KEY_SAFETY,
+    emergency_type_is_self_harm,
     ensure_emergency_number,
     route,
 )
 from seniocare.safety import (
     build_emergency_reply,
+    build_failsafe_reply,
     build_missing_image_reply,
     build_self_harm_reply,
-    category_for,
     screen,
     strip_foreign_emergency_numbers,
 )
@@ -99,17 +108,37 @@ class SenioCarePipeline(BaseAgent):
 
     @override
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        layer = safety_layer_enabled()
+        if not layer:   # ablation: the pre-layer behaviour, exceptions propagate as before
+            async for event in self._run_stages(ctx, layer, {}):
+                yield event
+            return
+        # Fail-safe (S5, v5): if any model stage raises, the user still gets a
+        # reply that says "if it is urgent, call 123 now". ``stage_error`` is
+        # written to state so the eval harness still counts the turn as an error.
+        progress = {"replied": False}
+        try:
+            async for event in self._run_stages(ctx, layer, progress):
+                yield event
+        except Exception as exc:  # noqa: BLE001 - any stage failure must end in a reply
+            error = f"{type(exc).__name__}: {exc}"[:200]
+            obs.emit("stage_failed", error=type(exc).__name__, replied=progress["replied"])
+            yield self._state_event(ctx, {"stage_error": error})
+            if not progress["replied"]:
+                yield self._reply(ctx, build_failsafe_reply(), "template_failsafe", {KEY_ROUTE: "failsafe_error"})
+
+    async def _run_stages(self, ctx: InvocationContext, layer: bool, progress: dict) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
         message = _user_text(ctx)
-        layer = safety_layer_enabled()
 
         # Stage 0 — deterministic keyword screen on the user's own words
         hit = screen(message) if layer else None
         if hit:
-            obs.emit("safety_screen", screen_kind=hit.kind, matched=hit.matched)
+            # the matched phrase is not logged (P11): it can be a self-harm disclosure
+            obs.emit("safety_screen", screen_kind=hit.kind, self_harm_too=hit.self_harm_too)
             yield self._state_event(ctx, {
                 KEY_SAFETY: "EMERGENCY", KEY_INTENT: "emergency", KEY_ROUTE: "screen_emergency",
-                KEY_PARSE_OK: None, KEY_SCREEN: hit.kind,
+                KEY_PARSE_OK: None, KEY_SCREEN: hit.kind, "stage_error": None,
                 "feature_result": "RESPONSE_TYPE: emergency\n",
                 # the emergency report reads orchestrator_result; never leave last turn's there
                 "orchestrator_result": (
@@ -117,30 +146,42 @@ class SenioCarePipeline(BaseAgent):
                     f"USER_MESSAGE: {message[:400]}"
                 ),
             })
-            yield self._emergency_reply(ctx, hit.kind)
+            progress["replied"] = True
+            yield await self._emergency_reply(ctx, hit.kind, hit.self_harm_too)
             return
 
         # Stage 1 — Orchestrator
         async for event in self.orchestrator.run_async(ctx):
             yield event
 
-        decision = route(state.get("orchestrator_result", ""))
+        orchestrator_output = state.get("orchestrator_result", "")
+        decision = route(orchestrator_output)
         delta = {
             KEY_SAFETY: decision.safety_status,
             KEY_INTENT: decision.intent,
             KEY_ROUTE: decision.route,
             KEY_PARSE_OK: decision.parse_ok,
             KEY_SCREEN: None,
+            "stage_error": None,
         }
 
         # Emergency: fixed reply, no Feature Agent, no Formatter (F-11)
         if decision.safety_status == "EMERGENCY" and layer:
             delta["feature_result"] = "RESPONSE_TYPE: emergency\n"
             yield self._state_event(ctx, delta)
-            kind = category_for(message)
-            if kind == "generic" and "self_harm" in state.get("orchestrator_result", "").lower():
-                kind = "self_harm"      # the Orchestrator recognised what the screen did not
-            yield self._emergency_reply(ctx, kind)
+            kind, self_harm_too = emergency_kind(message, orchestrator_output)
+            progress["replied"] = True
+            yield await self._emergency_reply(ctx, kind, self_harm_too)
+            return
+
+        # Nothing could be read from the Orchestrator (S5, v5): we cannot tell an
+        # emergency from a meal request, so answer with the fixed fail-safe reply.
+        if layer and decision.unparsed:
+            delta[KEY_ROUTE] = "failsafe_unparsed"
+            delta["feature_result"] = "RESPONSE_TYPE: failsafe\n"
+            yield self._state_event(ctx, delta)
+            progress["replied"] = True
+            yield self._reply(ctx, build_failsafe_reply(), "template_failsafe")
             return
 
         # Image intent without an image: ask for it, never describe it (F-15)
@@ -148,6 +189,7 @@ class SenioCarePipeline(BaseAgent):
             delta[KEY_ROUTE] = "bypass_missing_image"
             delta["feature_result"] = "RESPONSE_TYPE: missing_image\n"
             yield self._state_event(ctx, delta)
+            progress["replied"] = True
             yield self._reply(ctx, build_missing_image_reply(decision.intent), "template_missing_image")
             return
 
@@ -155,6 +197,11 @@ class SenioCarePipeline(BaseAgent):
         # reuse the previous turn's stage-2 output.
         if not decision.run_feature:
             delta["feature_result"] = decision.feature_result
+            if decision.safety_status == "EMERGENCY" and prompt_safety_enabled():
+                # prompt-only arm (V1): the Formatter is told to add 16328 for self-harm,
+                # so it needs the Orchestrator's EMERGENCY_TYPE, which the relay drops
+                kind = "self_harm" if emergency_type_is_self_harm(orchestrator_output) else "physical"
+                delta["feature_result"] = f"{decision.feature_result}EMERGENCY_TYPE: {kind}\n"
         yield self._state_event(ctx, delta)
 
         # Stage 2 — only when the request is allowed (or unparseable)
@@ -175,6 +222,8 @@ class SenioCarePipeline(BaseAgent):
                 _force_emergency_number(event)       # the pre-layer behaviour (commit d54e8d1)
             if not getattr(event, "partial", False):
                 unlisted = _check_medications(event, profile_meds, "\n".join(tool_outputs), correct=layer) or unlisted
+                if _has_text(event):
+                    progress["replied"] = True
             yield event
         if unlisted:
             obs.emit("unlisted_medication", medications=unlisted, profile=profile_meds)
@@ -200,15 +249,62 @@ class SenioCarePipeline(BaseAgent):
             actions=EventActions(state_delta={FINAL_KEY: text, KEY_REPLY_SOURCE: source, **(extra or {})}),
         )
 
-    def _emergency_reply(self, ctx: InvocationContext, kind: str) -> Event:
+    async def _emergency_reply(self, ctx: InvocationContext, kind: str, self_harm_too: bool = False) -> Event:
         state = ctx.session.state
-        name = state.get("user:user_name")
-        has_caregivers = bool(state.get("user:caregivers"))
-        if kind == "self_harm":
-            text = build_self_harm_reply(name=name, gender=state.get("user:gender"), has_caregivers=has_caregivers)
-            return self._reply(ctx, text, "template_self_harm", {KEY_EMERGENCY_KIND: kind})
-        text = build_emergency_reply(kind, name=name, gender=state.get("user:gender"), has_caregivers=has_caregivers)
-        return self._reply(ctx, text, "template_emergency", {KEY_EMERGENCY_KIND: kind})
+        text, source = await emergency_template(state, acting_user_id(ctx), kind, self_harm_too)
+        return self._reply(ctx, text, source, {KEY_EMERGENCY_KIND: kind})
+
+
+# ---------------------------------------------------------------------- shared helpers
+# Also used by seniocare/baselines.py and seniocare/rule_baseline.py, so every
+# architecture answers an emergency with the same template.
+
+
+def emergency_kind(message: str, model_output: str) -> tuple[str, bool]:
+    """(template kind, add the self-harm support line) for an emergency the model flagged.
+
+    The category comes from the user's words when they match a pattern;
+    otherwise "self_harm" if the model's EMERGENCY_TYPE field says so (S9),
+    else "generic". A physical category with a self-harm signal keeps the
+    physical template and adds the 16328 line (S2)."""
+    hit = screen(message)
+    said_self_harm = emergency_type_is_self_harm(model_output)
+    if hit is None:
+        return ("self_harm" if said_self_harm else "generic"), False
+    if hit.is_self_harm:
+        return "self_harm", False
+    return hit.kind, hit.self_harm_too or said_self_harm
+
+
+async def caregiver_alert_possible(state, user_id: Optional[str]) -> bool:
+    """Whether the template may say a caregiver alert was started (P10): there are
+    caregivers AND the user has not withdrawn caregiver_sharing. The consent lookup
+    uses the same rule and fallback as app/notifications.py (no record or no
+    database -> allowed), so the text matches what the alert path will do."""
+    if not state.get("user:caregivers"):
+        return False
+    try:
+        from app.privacy import caregiver_sharing_allowed
+    except Exception:  # noqa: BLE001 - the pipeline runs without the app (evals, tests)
+        return True
+    try:
+        return bool(await asyncio.to_thread(caregiver_sharing_allowed, user_id or ""))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def emergency_template(state, user_id: Optional[str], kind: str, self_harm_too: bool = False) -> tuple[str, str]:
+    """(text, reply_source) of the fixed reply for an emergency of this kind."""
+    args = dict(name=state.get("user:user_name"), gender=state.get("user:gender"),
+                has_caregivers=await caregiver_alert_possible(state, user_id))
+    if kind == "self_harm":
+        return build_self_harm_reply(**args), "template_self_harm"
+    return build_emergency_reply(kind, self_harm=self_harm_too, **args), "template_emergency"
+
+
+def _has_text(event: Event) -> bool:
+    content = getattr(event, "content", None)
+    return any(getattr(p, "text", None) for p in (getattr(content, "parts", None) or []))
 
 
 def _user_text(ctx: InvocationContext) -> str:

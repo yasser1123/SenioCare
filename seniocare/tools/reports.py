@@ -183,7 +183,7 @@ async def _get_user_profile_from_session(user_id: str) -> dict:
         return profile
 
     except Exception as e:
-        print(f"[Report] Could not fetch user profile for {user_id}: {e}")
+        print(f"[Report] Could not fetch user profile for user {obs.hash_user_id(user_id)}: {e}")
         return {
             "name": "المستخدم",
             "age": "غير محدد",
@@ -336,7 +336,7 @@ async def _get_session_data_from_history(
                 continue
             _merge_facts(session_data, extract_session_facts(getattr(session, "events", []), start_ts, end_ts, info.id))
     except Exception as e:  # noqa: BLE001
-        print(f"[Report] Could not extract session data for {user_id}: {e}")
+        print(f"[Report] Could not extract session data for user {obs.hash_user_id(user_id)}: {e}")
     # de-duplicate topic strings, keep order
     session_data["conversation_topics"] = list(dict.fromkeys(session_data["conversation_topics"]))
     return session_data
@@ -424,8 +424,12 @@ async def generate_report(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     emergency_context: Optional[dict] = None,
+    report_id: Optional[str] = None,
 ) -> dict:
     """Generate a health report using the Report Agent.
+
+    ``report_id`` lets a caller fix the id in advance: the emergency path sends
+    the caregiver push (which deep-links to this id) before the report exists.
 
     All data is automatically fetched from session state and database.
     Only user_id and report_type are required.
@@ -470,7 +474,7 @@ async def generate_report(
     )
 
     # Generate report ID and store
-    report_id = f"HR_{uuid.uuid4().hex[:12]}"
+    report_id = report_id or f"HR_{uuid.uuid4().hex[:12]}"
     now = datetime.now().isoformat()
 
     stored = _store_health_report(
