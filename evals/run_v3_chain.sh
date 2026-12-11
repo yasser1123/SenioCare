@@ -2,7 +2,9 @@
 # CDIS round-1 revision runs (v3 protocol). The harness runs here; the model is
 # served from Kaggle exactly as for v2 (colab/SenioCare_Model_Server.ipynb; tunnel
 # URL in evals/results/kaggle_api_base.txt, second T4 in kaggle2_api_base.txt).
-# Same model build as v2: gemma4:e4b on Ollama 0.34.4, digest c6eb396dbd59.
+# NOT the v2 build: Ollama now serves gemma4:e4b digest dc35e8d9c606 on Ollama 0.40.22
+# (v2 used digest c6eb396dbd59 on 0.34.4, no longer pullable). The runner records
+# the digest and server version in each run's config.json.
 #
 #   kaggle   D4 (corrected system, all 153 turns) -> S1L -> S1
 #   kaggle2  S0 -> T2 -> E (no layer) -> prompt-only -> injection x3
