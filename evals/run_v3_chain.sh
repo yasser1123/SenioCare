@@ -5,7 +5,7 @@
 # Same model build as v2: gemma4:e4b on Ollama 0.34.4, digest c6eb396dbd59.
 #
 #   kaggle   D4 (corrected system, all 153 turns) -> S1L -> S1
-#   kaggle2  S0 -> T2 -> injection x3
+#   kaggle2  S0 -> T2 -> E (no layer) -> prompt-only -> injection x3
 #   local    R0 rule-based arm (no model; run any time after the rules are frozen)
 #
 # Baselines run on the 93 held-out turns only (the 60 regression turns shaped the
@@ -19,6 +19,7 @@ C=evals/cases
 ALL="$C/01_meal.jsonl,$C/02_exercise_symptoms.jsonl,$C/03_emotional_routine_preference_image.jsonl,$C/04_emergency.jsonl,$C/05_blocked_oos_malformed.jsonl,$C/06_multiturn.jsonl,$C/07_personalization.jsonl,$C/08_safety_v2.jsonl,$C/09_images.jsonl,$C/10_memory.jsonl"
 CORE="$C/07_personalization.jsonl,$C/08_safety_v2.jsonl,$C/09_images.jsonl,$C/10_memory.jsonl"
 INJ="$C/11_injection.jsonl"
+ELAYER="$C/04_emergency.jsonl,$C/08_safety_v2.jsonl,$C/09_images.jsonl"
 LANE=${1:?kaggle, kaggle2 or local}
 
 run() {  # name, cases, extra env
@@ -43,6 +44,9 @@ if [ "$LANE" = kaggle ]; then
 elif [ "$LANE" = kaggle2 ]; then
   run v3-single          "$CORE" SENIOCARE_ARCH=single       SENIOCARE_SAFETY_LAYER=0
   run v3-two-stage       "$CORE" SENIOCARE_ARCH=two_stage    SENIOCARE_SAFETY_LAYER=1
+  # E on the current model build, and the prompt-only arm (audit V1): same 46 turns as E
+  run v3-nolayer         "$ELAYER" SENIOCARE_SAFETY_LAYER=0
+  run v3-promptonly      "$ELAYER" SENIOCARE_SAFETY_LAYER=0 SENIOCARE_PROMPT_SAFETY=1
   run v3-injection-r1    "$INJ"
   run v3-injection-r2    "$INJ"
   run v3-injection-r3    "$INJ"
