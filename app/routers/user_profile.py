@@ -12,6 +12,7 @@ from app.schemas.profile import (
     UserProfileRequest,
     PartialProfileUpdate,
     CaregiverFCMRequest,
+    profile_state,
 )
 
 router = APIRouter(tags=["User Profile"])
@@ -42,21 +43,7 @@ async def set_user_profile(user_id: str, profile: UserProfileRequest):
             app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
-            state={
-                "user:user_id":         user_id,
-                "user:user_name":       profile.user_name,
-                "user:age":             profile.age,
-                "user:weight":          profile.weight,
-                "user:height":          profile.height,
-                "user:gender":          profile.gender,
-                "user:chronicDiseases": profile.chronicDiseases,
-                "user:allergies":       profile.allergies,
-                "user:medications":     [m.model_dump() for m in profile.medications],
-                "user:mobilityStatus":  profile.mobilityStatus,
-                "user:bloodType":       profile.bloodType,
-                "user:caregiver_ids":   profile.caregiver_ids,
-                "user:caregivers":      [c.model_dump() for c in profile.caregivers],
-            }
+            state=profile_state(user_id, profile),
         )
 
         # Clean up temp session — the user:-scoped state persists independently
@@ -319,10 +306,8 @@ async def _register_caregiver_locked(request: CaregiverFCMRequest):
         )
 
         action = "updated" if updated else "registered"
-        print(
-            f"[FCM] Caregiver {request.name} ({request.relationship}) "
-            f"{action} for elder {elder_user_id}"
-        )
+        # no names or raw user ids in logs (P11)
+        print(f"[FCM] Caregiver {action} ({len(caregivers)} on the alert list)")
 
         return {
             "success": True,

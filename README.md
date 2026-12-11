@@ -129,7 +129,7 @@ runs reachability, a completion, a tool call, a tool-result round trip and ADK's
 - **A model server.** By default [Ollama](https://ollama.com/) on this machine with the model pulled (`ollama pull gemma4:e4b`), or a remote endpoint per [Model configuration](#model-configuration). The model must support tool calling; `scripts/check_model.py` tells you.
 - **PostgreSQL** — two databases (or two schemas): one for tools data, one for ADK sessions. [Neon](https://neon.tech/) works. Connections are pooled with connect and query deadlines.
 - *Optional:* **SerpAPI key** — without it the three search tools return a structured error and the rest of the pipeline continues.
-- *Optional:* **Firebase service-account JSON** — needed for push notifications and for `AUTH_MODE=firebase`.
+- **Firebase service-account JSON** — needed for push notifications and for `AUTH_MODE=firebase`, the default (without it the server refuses to start unless `AUTH_MODE=off` is set).
 
 ### Install
 
@@ -150,7 +150,7 @@ cp .env.example .env
 | `APP_DATABASE_URL` | **Yes** | Tools database |
 | `SESSION_DB_URL` | **Yes** | ADK session store (falls back to local SQLite if unset) |
 | `MODEL_NAME`, `MODEL_API_BASE`, `MODEL_API_KEY` | No | Model; defaults to local Ollama |
-| `AUTH_MODE` | No | `firebase` or `off`. Unset: `firebase` when the Firebase file exists, else `off` (announced at startup) |
+| `AUTH_MODE` | No | `firebase` (default; refuses to start without the Firebase file) or `off` (must be explicit; announced loudly at startup) |
 | `ADMIN_UIDS` | No | Firebase uids allowed on `/metrics`, `/dev-ui`, `/debug`, eval sets |
 | `SERPAPI_KEY` | No | Web/YouTube/medical search |
 | `FIREBASE_CREDENTIALS_PATH` | No | FCM service account and token verification |
@@ -168,13 +168,13 @@ cp .env.example .env
 python main.py
 ```
 
-Serves on `http://localhost:8080`. Swagger UI at `/docs`. Tables are created and seeded on first import. The startup banner shows the resolved model, endpoint and auth mode; `GET /health` shows the same plus live checks.
+Serves on `http://localhost:8080`. Swagger UI at `/docs`. Tables are created and seeded on first import. The startup banner shows the resolved model, endpoint and auth mode; `GET /debug/health` (admin only) shows the same plus live checks; the public `GET /health` returns status only.
 
 ---
 
 ## API
 
-All routes except `/health`, `/docs`, `/openapi.json`, `/redoc` and `/list-apps` require `Authorization: Bearer <Firebase ID token>` when `AUTH_MODE=firebase`. A request may act on `user_id` U when the token's uid is U or is listed in U's `user:caregiver_ids`.
+All routes except `/health`, `/docs`, `/openapi.json`, `/redoc` and `/list-apps` require `Authorization: Bearer <Firebase ID token>` when `AUTH_MODE=firebase`. A request may act on `user_id` U when the token's uid is U. A uid listed in U's `user:caregiver_ids` gets read-only access (GET on U's chat history and reports) unless U has withdrawn `caregiver_sharing`. Chat (`/run`, `/run_sse`) is refused when U's newest `data_processing` consent is a withdrawal.
 
 ### Chat
 
@@ -196,12 +196,13 @@ Responses stream as SSE events. Render events whose `author` is `formatter_agent
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Config plus live checks: DB `SELECT 1`, model-server reachability, auth mode. `?probe=full` also sends a one-token completion |
+| `GET` | `/health` | Public status only (`healthy` / `degraded` from a DB `SELECT 1`); no configuration, no model call |
+| `GET` | `/debug/health` | Admin only. Config plus live checks: DB, model-server reachability, auth mode. `?probe=full` also sends a one-token completion |
 | `GET` | `/metrics/summary?hours=24` | p50/p95 latency and tokens per stage, cost per turn, intent and safety distribution, tool latency and guard hits, SerpAPI spend, emergency escalation outcomes (admin) |
 | `POST` | `/create-session` | Create a session, returns `session_id` |
 | `GET` | `/chat-history/{user_id}` | List conversations with headlines |
 | `GET` | `/chat-history/{user_id}/{session_id}` | Full turns for one conversation |
-| `POST` | `/set-user-profile/{user_id}` | Create/replace the health profile (`caregiver_ids` is the caregiver allow-list) |
+| `POST` | `/set-user-profile/{user_id}` | Create/replace the health profile (`caregiver_ids` is the caregiver allow-list; leave `caregiver_ids` / `caregivers` out to keep the stored lists) |
 | `GET` | `/get-user-profile/{user_id}` | Read the health profile |
 | `POST` | `/sync-user-profile/{user_id}` | Partial profile update |
 | `POST` | `/register-caregiver-fcm` | Register a caregiver device token (caller must be that caregiver) |

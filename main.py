@@ -43,6 +43,10 @@ from app.scheduler import setup_scheduler, shutdown_scheduler
 
 load_dotenv(override=True)
 
+# Authentication is on by default (P1, v5): refuse to start in firebase mode
+# without the service-account file; AUTH_MODE=off must be explicit and is loud.
+_auth_cfg.check_startup()
+
 # Suppress Pydantic schema warnings from ADK internals
 warnings.filterwarnings("ignore", message=".*Unable to generate pydantic-core schema.*")
 warnings.filterwarnings("ignore", message=".*EXPERIMENTAL.*")
@@ -83,8 +87,6 @@ app.include_router(privacy.router)
 from app import auth as _auth  # noqa: E402
 
 app.add_middleware(_auth.AuthMiddleware)
-if _auth.AUTH_MODE == "off":
-    print("[SenioCare] WARNING: AUTH_MODE=off — every endpoint is open. Set AUTH_MODE=firebase for any shared deployment.")
 
 # =============================================================================
 # OBSERVABILITY — trace id + request latency (Point C in docs/INSTRUMENTATION.md)
@@ -200,7 +202,8 @@ if __name__ == "__main__":
     POST /consent/{{user_id}}          - Grant / withdraw consent (owner only)
     DELETE /user-data/{{user_id}}      - Delete all my data (owner only)
 
-    GET  /health              - Health check (?probe=full to call the model)
+    GET  /health              - Public status only (healthy / degraded)
+    GET  /debug/health        - Admin: config + checks (?probe=full to call the model)
     GET  /metrics/summary     - Latency / tokens / cost / routing, last N hours
     GET  /docs                - Swagger UI
 

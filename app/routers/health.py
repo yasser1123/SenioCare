@@ -1,7 +1,8 @@
 """Health check router.
 
-GET /health              cheap: config + reachability of the DB and model server
-GET /health?probe=full   also sends a one-token completion to the model
+GET /health                    public: status only (database check), no config, no model call
+GET /debug/health              admin: config + reachability of the DB and model server
+GET /debug/health?probe=full   admin: also sends a one-token completion to the model
 """
 
 import asyncio
@@ -99,14 +100,25 @@ async def _check_model_completion() -> dict:
 
 
 @router.get("/health")
-async def health_check(
+async def health_check():
+    """Public status for monitoring: no configuration, no model URL, no model call (P12, v5).
+
+    Only the app database is checked. The model-server checks and the full
+    configuration moved to the admin-only GET /debug/health."""
+    database = await asyncio.to_thread(_check_database)
+    return {"status": "healthy" if database.get("ok") else "degraded", "service": "seniocare-api"}
+
+
+@router.get("/debug/health")
+async def health_details(
     probe: str = Query(
         "basic",
         pattern="^(basic|full)$",
         description="'basic' checks reachability; 'full' also runs a one-token completion",
     ),
 ):
-    """Health check for monitoring and for verifying a remote model server."""
+    """Admin only (the /debug/ prefix is an admin path in app/auth.py): configuration,
+    model-server reachability and, with ?probe=full, a one-token completion."""
     db_type = "Neon PostgreSQL" if "neon" in SESSION_DB else SESSION_DB.split("://")[0]
     memory_type = (
         "PostgreSQL"

@@ -9,13 +9,19 @@ grant or a withdrawal is a new row, nothing is updated or deleted except by
 
 Consent types: ``data_processing`` and ``caregiver_sharing``.
 
-Defaults (deliberately unchanged): a user who has never recorded a consent
-row behaves exactly as before this module existed. Only an explicit
-withdrawal changes behaviour, and only for ``caregiver_sharing`` (see
-``caregiver_sharing_allowed``). ``data_processing`` is recorded and reported
-but not yet enforced anywhere: withdrawing it does not stop the assistant from
-processing messages. The app is expected to stop calling the API, or to call
-DELETE /user-data/{user_id}.
+Enforcement (v5, P6 and P10): only an explicit withdrawal changes behaviour.
+
+- ``data_processing`` withdrawn: chat (/run, /run_sse) is refused with a clear
+  message (app/auth.py) and the scheduler skips the user (app/scheduler.py).
+- ``caregiver_sharing`` withdrawn: no caregiver push (app/notifications.py),
+  no caregiver read access (app/auth.py), and the emergency reply does not
+  say that an alert was started (seniocare/pipeline.py).
+
+Legacy default-allow: a user with NO consent row behaves exactly as before
+this module existed (processing and sharing allowed), because the apps
+deployed before consent records existed never asked. The same default applies
+when the consent table cannot be read (no APP_DATABASE_URL, network failure):
+availability over strictness, logged as a warning. Both are documented limits.
 
 Data deletion
 -------------
@@ -142,6 +148,34 @@ def get_consent(user_id: str) -> dict[str, Any]:
     return {"current": current, "history": history}
 
 
+def _consent_allowed(user_id: str, consent_type: str) -> bool:
+    """False only if the newest row of ``consent_type`` is a withdrawal (see module doc)."""
+    if not user_id:
+        return True
+    try:
+        current = get_consent(user_id)["current"][consent_type]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[Consent] lookup failed for %s, keeping default (allow): %s", consent_type, e)
+        return True
+    return current is None or bool(current["granted"])
+
+
+def data_processing_allowed(user_id: str) -> bool:
+    """False only if the user's newest ``data_processing`` row is a withdrawal (P6, v5).
+
+    No row -> True (legacy default-allow, see the module docstring)."""
+    return _consent_allowed(user_id, "data_processing")
+
+
+DATA_PROCESSING_WITHDRAWN_MESSAGE = (
+    "You withdrew consent to data processing, so the assistant cannot process messages. "
+    "Grant it again in the app's privacy settings (POST /consent/{user_id}) to continue. "
+    "In an emergency call 123. "
+    "سحبت موافقتك على معالجة بياناتك، فالمساعد مش هيقدر يرد على الرسائل. "
+    "لو عايز تكمل، فعّل الموافقة تاني من إعدادات الخصوصية. ولو فيه حالة طوارئ اتصل بالإسعاف على 123."
+)
+
+
 def caregiver_sharing_allowed(user_id: str) -> bool:
     """False only if the user's newest ``caregiver_sharing`` row is a withdrawal.
 
@@ -152,14 +186,7 @@ def caregiver_sharing_allowed(user_id: str) -> bool:
     does not silently stop emergency alerts. That is a deliberate choice of
     availability over strictness and is documented in the paper's limitations.
     """
-    if not user_id:
-        return True
-    try:
-        current = get_consent(user_id)["current"]["caregiver_sharing"]
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[Consent] lookup failed for caregiver_sharing, keeping default (allow): %s", e)
-        return True
-    return current is None or bool(current["granted"])
+    return _consent_allowed(user_id, "caregiver_sharing")
 
 
 # ---------------------------------------------------------------------------
@@ -169,9 +196,11 @@ def caregiver_sharing_allowed(user_id: str) -> bool:
 
 def delete_app_db_rows(user_id: str) -> dict[str, int]:
     """Delete the user's rows from every per-user app-DB table, in one transaction."""
-    from seniocare.observability import hash_user_id
+    from seniocare.observability import hash_user_id, legacy_hash_user_id
 
-    values = {"user_id": user_id, "user_hash": hash_user_id(user_id)}
+    # Trace rows may carry the keyed hash or the older plain hash (P11): delete both.
+    values = {"user_id": [user_id],
+              "user_hash": list(dict.fromkeys([hash_user_id(user_id), legacy_hash_user_id(user_id)]))}
     conn = _get_connection()
     cursor = conn.cursor()
     counts: dict[str, int] = {}
@@ -182,8 +211,10 @@ def delete_app_db_rows(user_id: str) -> dict[str, int]:
             if not (row and row["t"]):
                 counts[table] = 0  # table never created in this database
                 continue
-            cursor.execute(f"DELETE FROM {table} WHERE {column} = %s", (values[kind],))
-            counts[table] = cursor.rowcount
+            counts[table] = 0
+            for value in values[kind]:
+                cursor.execute(f"DELETE FROM {table} WHERE {column} = %s", (value,))
+                counts[table] += cursor.rowcount
         conn.commit()
     except Exception:
         conn.rollback()

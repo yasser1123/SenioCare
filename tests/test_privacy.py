@@ -279,6 +279,39 @@ def test_consent_lookup_failure_falls_back_to_default(monkeypatch, firebase_call
 
     monkeypatch.setattr(privacy, "_get_connection", broken)
     assert privacy.caregiver_sharing_allowed("elder_1") is True  # documented default, logged as a warning
+    assert privacy.data_processing_allowed("elder_1") is True
+
+
+def test_data_processing_consent_follows_the_newest_record(db):
+    # P6 (v5): no record = legacy default-allow; the newest row decides
+    assert privacy.data_processing_allowed("elder_1") is True
+    privacy.record_consent("elder_1", "data_processing", False)
+    assert privacy.data_processing_allowed("elder_1") is False
+    assert privacy.caregiver_sharing_allowed("elder_1") is True     # independent consent types
+    privacy.record_consent("elder_1", "data_processing", True)
+    assert privacy.data_processing_allowed("elder_1") is True
+
+
+def test_withdrawn_caregiver_sharing_blocks_caregiver_reads(client, db):
+    # P10 (v5): withdrawal stops caregiver reads, not only pushes
+    assert client.get("/chat-history/elder_1", headers=H("tok-son")).status_code == 200
+    privacy.record_consent("elder_1", "caregiver_sharing", False)
+    r = client.get("/chat-history/elder_1", headers=H("tok-son"))
+    assert r.status_code == 403 and "caregiver sharing" in r.json()["detail"]
+    assert client.get("/chat-history/elder_1", headers=H("tok-elder")).status_code == 200   # the owner still can
+
+
+def test_delete_removes_trace_rows_under_the_keyed_and_the_old_hash(client, db, sessions, monkeypatch):
+    # P11 (v5): rows written before a hash key was set carry the plain hash
+    from seniocare import observability as obs
+
+    monkeypatch.setenv(obs.USER_HASH_KEY_ENV, "k")
+    keyed, plain = obs.hash_user_id("elder_1"), obs.legacy_hash_user_id("elder_1")
+    assert keyed != plain
+    db.tables["llm_traces"] = [{"user_hash": keyed}, {"user_hash": plain}, {"user_hash": "someone_else"}]
+    r = client.delete("/user-data/elder_1", headers=H("tok-elder"))
+    assert r.status_code == 200 and r.json()["deleted"]["llm_traces"] == 2
+    assert db.tables["llm_traces"] == [{"user_hash": "someone_else"}]
 
 
 # ---------------------------------------------------------------------------
