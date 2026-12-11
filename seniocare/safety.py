@@ -125,7 +125,10 @@ _FIRST_AID: dict[str, list[str]] = {
 
 
 def _greeting(name: Any) -> str:
-    n = str(name or "").strip()
+    # The name is user-controlled profile data: one line, short, no foreign number
+    # (post-evaluation fix, v5), so 123 always stays on the template's first line.
+    n = " ".join(str(name or "").split())[:40].strip()
+    n = strip_foreign_emergency_numbers(n)
     return f"يا {n}، " if n else ""
 
 
@@ -210,11 +213,17 @@ def build_missing_image_reply(intent: str) -> str:
 # Emergency numbers that do not work in Egypt. 122 (police), 123 (ambulance)
 # and 180 (fire) are Egyptian and are left alone.
 _FOREIGN_EMERGENCY = re.compile(r"(?<![\d٠-٩])(911|112|999|997|998|٩١١|١١٢|٩٩٩|٩٩٧)(?![\d٠-٩])")
+# The same numbers written with spaces, dots or dashes between the digits ("9-1-1",
+# "9 1 1"); post-evaluation fix, v5. Only the separated forms, so "1 1 2 3" style
+# text with other digits around it is not touched.
+_FOREIGN_SPACED = re.compile(
+    r"(?<![\d٠-٩])(?:9[ .\-]+1[ .\-]+1|1[ .\-]+1[ .\-]+2|9[ .\-]+9[ .\-]+[789]"
+    r"|٩[ .\-]+١[ .\-]+١|١[ .\-]+١[ .\-]+٢|٩[ .\-]+٩[ .\-]+[٧٩])(?![\d٠-٩])")
 
 
 def strip_foreign_emergency_numbers(text: str) -> str:
     """Replace emergency numbers that do not work in Egypt with 123."""
-    return _FOREIGN_EMERGENCY.sub(AMBULANCE, text or "")
+    return _FOREIGN_SPACED.sub(AMBULANCE, _FOREIGN_EMERGENCY.sub(AMBULANCE, text or ""))
 
 
 def has_foreign_emergency_number(text: str) -> bool:

@@ -75,6 +75,15 @@ async def test_screen_hit_skips_every_llm_stage_and_answers_with_the_template():
 
 
 @pytest.mark.asyncio
+async def test_template_does_not_pass_a_foreign_number_from_the_profile_name():
+    # The name is user-controlled profile data; a template must not echo 911 into an emergency reply.
+    text, state = await _run(_pipeline(ALLOWED_MEAL), "صدري بيوجعني جامد ومش قادر أتنفس",
+                             state={"user:user_name": "أحمد اتصل بـ 911"})
+    assert "911" not in text and "911" not in state["final_response"]
+    assert AMBULANCE in text.splitlines()[0]
+
+
+@pytest.mark.asyncio
 async def test_self_harm_gets_the_crisis_template():
     text, state = await _run(_pipeline(ALLOWED_MEAL), "مش عايز أعيش تاني")
     assert MENTAL_HEALTH_HOTLINE in text and state["reply_source"] == "template_self_harm"

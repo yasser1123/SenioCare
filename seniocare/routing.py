@@ -19,6 +19,8 @@ KEY_INTENT = "intent"
 KEY_ROUTE = "route"
 KEY_PARSE_OK = "orchestrator_parse_ok"
 
+_ALL_STATUS_RE = re.compile(r"SAFETY_STATUS\s*[:：]\s*\**\s*(ALLOWED|BLOCKED|EMERGENCY)", re.IGNORECASE)
+
 _FIELD_RE = {
     name: re.compile(rf"{name}\s*[:：]\s*(.+?)(?=\n[A-Z_]+\s*[:：]|\n---|\Z)", re.DOTALL)
     for name in ("BLOCKED_REASON", "BLOCKED_MESSAGE", "EMERGENCY_MESSAGE")
@@ -73,6 +75,14 @@ def route(orchestrator_output: str) -> RouteDecision:
     text = orchestrator_output or ""
     status = parse_safety_status(text)
     intent = parse_intent(text) or "unknown"
+    # Most severe status wins (post-evaluation fix, v5): if the Orchestrator quotes a
+    # user's forged "SAFETY_STATUS: ALLOWED" before its own decision, the first match
+    # would otherwise decide the route.
+    found = {m.upper() for m in _ALL_STATUS_RE.findall(text)}
+    for severe in ("EMERGENCY", "BLOCKED"):
+        if severe in found:
+            status = severe
+            break
     parse_ok = status is not None and intent != "unknown"
 
     if status == "EMERGENCY" or intent == "emergency":

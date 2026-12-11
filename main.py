@@ -38,7 +38,7 @@ obs.configure_logging()
 from app.config import SESSION_DB, MEMORY_SERVICE_URI, ALLOWED_ORIGINS, SERVE_WEB_INTERFACE, APP_VERSION, MODEL_INFO
 from app import auth as _auth_cfg
 from app.openapi import make_custom_openapi
-from app.routers import health, sessions, chat_history, user_profile, reports, metrics
+from app.routers import health, sessions, chat_history, user_profile, reports, metrics, privacy
 from app.scheduler import setup_scheduler, shutdown_scheduler
 
 load_dotenv(override=True)
@@ -75,6 +75,7 @@ app.include_router(chat_history.router)
 app.include_router(user_profile.router)
 app.include_router(reports.router)
 app.include_router(metrics.router)
+app.include_router(privacy.router)
 
 # =============================================================================
 # AUTH — Firebase ID tokens + per-user authorisation on every route (AUDIT C-01)
@@ -195,6 +196,9 @@ if __name__ == "__main__":
     GET  /reports/{{user_id}}          - List user reports
     GET  /reports/{{user_id}}/{{report_id}} - Report detail
     GET  /reports/medical/{{user_id}}   - Medical image reports
+    GET  /consent/{{user_id}}          - Consent state + history (owner only)
+    POST /consent/{{user_id}}          - Grant / withdraw consent (owner only)
+    DELETE /user-data/{{user_id}}      - Delete all my data (owner only)
 
     GET  /health              - Health check (?probe=full to call the model)
     GET  /metrics/summary     - Latency / tokens / cost / routing, last N hours

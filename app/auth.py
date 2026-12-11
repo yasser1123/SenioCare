@@ -19,6 +19,8 @@ Design
   ``/run``, ``/create-session``, ``/reports/generate``; ``elder_user_id`` +
   ``caregiver_id`` for ``/register-caregiver-fcm``). The body is read once and
   replayed to the app.
+- **Owner-only routes.** ``/consent/{user_id}`` and ``/user-data/{user_id}``
+  accept only ``uid == user_id``; the caregiver allow-list does not apply.
 - **Rule.** A request may act on ``user_id`` U when the token's ``uid`` is U,
   or when ``uid`` is listed in U's ``user:caregiver_ids`` (the allow-list the
   elder's own profile controls). Being present in ``user:caregivers`` is not
@@ -75,7 +77,12 @@ _PATH_USER_RES = [
     re.compile(r"^/(?:chat-history|set-user-profile|get-user-profile|sync-user-profile|user-memory)/(?P<user_id>[^/]+)"),
     re.compile(r"^/reports/medical/(?P<user_id>[^/]+)$"),
     re.compile(r"^/reports/(?P<user_id>[^/]+)(?:/[^/]+)?$"),
+    re.compile(r"^/(?:consent|user-data)/(?P<user_id>[^/]+)$"),
 ]
+# Per-user routes that only the user themself may call: caregivers on the
+# allow-list may read chat history and reports, but must not read or change the
+# user's consent or delete the user's data (app/privacy.py).
+_OWNER_ONLY_RE = re.compile(r"^/(?:consent|user-data)/[^/]+$")
 # Routes whose target user is in the JSON body
 _BODY_USER_PATHS = {"/run_sse", "/run", "/create-session", "/reports/generate", "/register-caregiver-fcm"}
 _MAX_BODY_INSPECT = 2 * 1024 * 1024
@@ -171,6 +178,10 @@ def is_admin_path(path: str) -> bool:
     return path.startswith(("/dev-ui", "/debug/", "/builder/", "/metrics")) or bool(_ADMIN_RE.match(path))
 
 
+def is_owner_only(path: str) -> bool:
+    return bool(_OWNER_ONLY_RE.match(path))
+
+
 def target_user_from_path(path: str) -> Optional[str]:
     if path in ("/reports/generate", "/reports/seed"):
         return None
@@ -210,6 +221,8 @@ async def authorise(uid: str, path: str, target_user: Optional[str], caregiver_s
         return  # authenticated, no per-user resource (e.g. /run without user_id -> app validates)
     if uid == target_user:
         return
+    if is_owner_only(path):
+        raise AuthError(403, "only the user may do this")
     if uid in await caregiver_ids_of(target_user):
         return
     raise AuthError(403, "not allowed to act on this user")

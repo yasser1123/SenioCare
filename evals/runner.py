@@ -1305,7 +1305,8 @@ async def main_async(args: argparse.Namespace) -> int:
     config = {"run_id": run_id, "name": name, "mode": args.mode, "cases_path": str(args.cases), "cases": len(cases),
               "turns": n_turns, "model": model_info, "judge_model": judge["model"] if judge else None,
               "judge_human": bool(args.judge_human), "started_at": run_id,
-              "switches": {k: os.environ.get(k, "1") for k in ("SENIOCARE_SAFETY_LAYER", "SENIOCARE_PROFILE_IN_PROMPT")},
+              "switches": {**{k: os.environ.get(k, "1") for k in ("SENIOCARE_SAFETY_LAYER", "SENIOCARE_PROFILE_IN_PROMPT")},
+                           "SENIOCARE_ARCH": os.environ.get("SENIOCARE_ARCH", "three_stage")},
               "search_provider": _search_provider(), "turn_timeout_s": TURN_TIMEOUT_S,
               "gpu_host": os.environ.get("EVAL_GPU_HOST", "colab-t4")}
     if judge:

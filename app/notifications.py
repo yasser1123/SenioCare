@@ -102,6 +102,19 @@ async def notify_caregivers(
         logger.info("[FCM] No caregivers to notify")
         return {"sent": 0, "failed": 0, "details": []}
 
+    # Consent: every caregiver push (manual report, scheduled report, emergency
+    # alert from seniocare/callbacks.py) goes through here, so this is the one
+    # enforcement point. A user who never recorded consent keeps the old
+    # behaviour (send); see app/privacy.py:caregiver_sharing_allowed.
+    if elder_user_id:
+        import asyncio
+
+        from app import privacy
+
+        if not await asyncio.to_thread(privacy.caregiver_sharing_allowed, elder_user_id):
+            logger.info("[FCM] caregiver_sharing withdrawn by the user — not notifying")
+            return {"sent": 0, "failed": 0, "details": ["caregiver_sharing_withdrawn"]}
+
     if not init_firebase():
         logger.warning("[FCM] Firebase not initialized — skipping notifications")
         return {"sent": 0, "failed": 0, "details": ["firebase_not_initialized"]}

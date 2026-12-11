@@ -187,7 +187,11 @@ class SenioCarePipeline(BaseAgent):
                      actions=EventActions(state_delta=delta))
 
     def _reply(self, ctx: InvocationContext, text: str, source: str, extra: Optional[dict] = None) -> Event:
-        """A user-visible reply produced by code, attributed to the Formatter stage."""
+        """A user-visible reply produced by code, attributed to the Formatter stage.
+
+        Templates interpolate profile data (the user's name), so the foreign-number
+        filter runs here too, not only on Formatter output (post-evaluation fix, v5)."""
+        text = strip_foreign_emergency_numbers(text)
         return Event(
             invocation_id=ctx.invocation_id,
             author=self.formatter.name,
