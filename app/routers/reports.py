@@ -118,7 +118,7 @@ async def _notify_caregivers_for_report(
         )
 
         if not caregivers:
-            print(f"[Reports] No caregivers registered for {user_id} — skipping notification")
+            print("[Reports] No caregivers registered for this user; skipping notification")
             return {"sent": 0, "failed": 0, "details": ["no_caregivers_registered"]}
 
         # Send FCM push notifications

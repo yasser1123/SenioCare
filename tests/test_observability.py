@@ -100,6 +100,23 @@ def test_hash_user_id_is_stable_and_not_the_id():
     assert obs.hash_user_id(None) is None
 
 
+def test_user_hash_is_keyed_when_a_secret_is_set(monkeypatch):
+    # P11 (v5): an unkeyed SHA-256 of a guessable id can be reversed by hashing candidates
+    import hashlib
+    import hmac
+
+    monkeypatch.delenv(obs.USER_HASH_KEY_ENV, raising=False)
+    plain = obs.hash_user_id("elder_123")
+    assert plain == obs.legacy_hash_user_id("elder_123") == hashlib.sha256(b"elder_123").hexdigest()[:12]
+
+    monkeypatch.setenv(obs.USER_HASH_KEY_ENV, "s3cret")
+    keyed = obs.hash_user_id("elder_123")
+    assert keyed == hmac.new(b"s3cret", b"elder_123", hashlib.sha256).hexdigest()[:12]
+    assert keyed != plain and len(keyed) == 12
+    monkeypatch.setenv(obs.USER_HASH_KEY_ENV, "other")
+    assert obs.hash_user_id("elder_123") != keyed
+
+
 # ---------------------------------------------------------------------------
 # parsing
 # ---------------------------------------------------------------------------

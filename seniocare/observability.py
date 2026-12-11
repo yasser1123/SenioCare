@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -96,11 +97,37 @@ def current_trace_id() -> str | None:
     return _trace_id.get()
 
 
-def hash_user_id(user_id: str | None) -> str | None:
-    """Truncated SHA-256 so records correlate per user without storing the id (health data)."""
+USER_HASH_KEY_ENV = "SENIOCARE_USER_HASH_KEY"
+_warned_unkeyed = False
+
+
+def legacy_hash_user_id(user_id: str | None) -> str | None:
+    """Truncated plain SHA-256: the pre-v5 trace hash, and the fallback without a key."""
     if not user_id:
         return None
     return hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:12]
+
+
+def hash_user_id(user_id: str | None) -> str | None:
+    """Pseudonymous user tag for traces and logs (health data, so never the raw id).
+
+    HMAC-SHA-256 keyed with SENIOCARE_USER_HASH_KEY (P11, v5): a plain hash of
+    a known or guessable id can be reversed by hashing candidate ids. Without the
+    key it falls back to the plain hash and warns once. Changing the key breaks
+    the link to older trace rows; "delete all my data" removes rows under both
+    the keyed and the plain hash (app/privacy.py)."""
+    global _warned_unkeyed
+    if not user_id:
+        return None
+    key = os.environ.get(USER_HASH_KEY_ENV, "")
+    if key:
+        return hmac.new(key.encode("utf-8"), str(user_id).encode("utf-8"), hashlib.sha256).hexdigest()[:12]
+    if not _warned_unkeyed:
+        _warned_unkeyed = True
+        logging.getLogger("seniocare.observability").warning(
+            "%s is not set: user ids in traces use an unkeyed SHA-256, which can be reversed "
+            "by hashing candidate ids. Set it for any shared deployment.", USER_HASH_KEY_ENV)
+    return legacy_hash_user_id(user_id)
 
 
 # =============================================================================
