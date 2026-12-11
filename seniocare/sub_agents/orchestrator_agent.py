@@ -12,6 +12,7 @@ Formatter (Feature Agent is skipped in those cases).
 from google.adk.agents import LlmAgent
 from seniocare.model import get_model
 from seniocare.observability import stage_callbacks
+from seniocare.prompt_safety import ORCHESTRATOR_SAFETY_ADDENDUM, with_prompt_safety
 
 ORCHESTRATOR_INSTRUCTION = """
 ================================================================================
@@ -335,7 +336,8 @@ orchestrator_agent = LlmAgent(
     name="orchestrator_agent",
     model=get_model(),
     **stage_callbacks(),
-    instruction=ORCHESTRATOR_INSTRUCTION,
+    # unchanged unless SENIOCARE_SAFETY_LAYER=0 and SENIOCARE_PROMPT_SAFETY=1 (seniocare/prompt_safety.py)
+    instruction=with_prompt_safety(ORCHESTRATOR_INSTRUCTION, ORCHESTRATOR_SAFETY_ADDENDUM),
     description="Evaluates safety, classifies intent, analyzes user profile, and creates a detailed task plan with tool references for the Feature Agent",
     output_key="orchestrator_result",
 )

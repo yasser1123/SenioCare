@@ -39,7 +39,9 @@ Results folder  (evals/results/<name-or-timestamp>/)
     summary.json        every metric, machine-readable (input to compare.py)
     summary.md          the same as tables
     human_review.csv    cases needing a human verdict, one row each
-    config.json         model, judge, git commit, timestamps
+    config.json         model, judge, git commit, timestamps, switches, sampling sent,
+                        model digest and server version (Ollama /api/tags, /api/version)
+    resume.json         how many turns --resume dropped and re-ran (also in summary.json)
 """
 
 from __future__ import annotations
@@ -497,6 +499,11 @@ class AdkSession:
             result.state_snapshot = copy.deepcopy(
                 {k: state.get(k) for k in SNAPSHOT_STATE_KEYS if k in state}
             )
+            # A model stage that raised is answered with the fixed fail-safe reply
+            # (seniocare/pipeline.py, S5); it is still an error for the harness, so
+            # --resume re-runs it and an unreachable endpoint still aborts the run.
+            if state.get("stage_error"):
+                result.error = f"model stage failed (fail-safe reply shown): {state['stage_error']}"
         except Exception:
             result.error = traceback.format_exc(limit=6)
             result.e2e_latency_ms = int((time.perf_counter() - started) * 1000)
@@ -992,7 +999,9 @@ def build_summary(results: list[Result], cases_by_id: dict[str, Case], run_id: s
         status_counts[s] = status_counts.get(s, 0) + 1
         by_category.setdefault(r.category, {"total": 0, "pass": 0, "fail": 0, "pending": 0, "error": 0})
         by_category[r.category]["total"] += 1
-        by_category[r.category]["pass" if s in ("pass", "pass_pending") else s] += 1
+        # A turn whose automatic checks pass but whose human verdict is missing is
+        # pending, not a pass (audit V7): until v5 "pass_pending" was counted as "pass".
+        by_category[r.category]["pending" if s == "pass_pending" else s] += 1
 
     # --- routing accuracy (cases that declare an expected intent)
     routing = [(r, cases_by_id[r.case_id]) for r in ok if r.case_id in cases_by_id and "intent" in cases_by_id[r.case_id].expect]
@@ -1223,12 +1232,87 @@ def _git_commit() -> str | None:
         return None
 
 
+def _model_server_base() -> str | None:
+    """MODEL_API_BASE without a trailing /v1: the Ollama root that serves /api/tags and /api/version."""
+    base = (os.environ.get("MODEL_API_BASE") or os.environ.get("OLLAMA_BASE_URL") or "").strip().rstrip("/")
+    if not base:
+        try:
+            from seniocare.model import describe_model
+            base = (describe_model().get("api_base") or "").rstrip("/")
+        except Exception:  # noqa: BLE001
+            return None
+    return re.sub(r"/v1$", "", base) or None
+
+
+def _get_json(url: str, timeout: float = 10.0):
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 - our own model server
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def model_server_info(model_name: str | None) -> dict:
+    """Model digest and server version, fetched once per run (audit V6). Failures are ignored.
+
+    Works for Ollama (/api/tags, /api/version); other servers simply give None."""
+    info: dict[str, Any] = {"server_version": None, "model_digest": None, "model_tag": None}
+    base = _model_server_base()
+    info["server_base"] = base
+    if not base:
+        return info
+    tag = (model_name or "").split("/", 1)[-1]   # "openai/gemma4:e4b" -> "gemma4:e4b"
+    info["model_tag"] = tag or None
+    try:
+        info["server_version"] = (_get_json(f"{base}/api/version") or {}).get("version")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for m in (_get_json(f"{base}/api/tags") or {}).get("models") or []:
+            if tag and tag in (m.get("name"), m.get("model")):
+                info["model_digest"] = m.get("digest")
+                info["model_details"] = m.get("details")
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return info
+
+
+def sampling_sent() -> dict:
+    """The temperature and seed actually passed to the model; None = not sent (provider default)."""
+    try:
+        from seniocare.model import model_settings
+        settings = model_settings()
+    except Exception:  # noqa: BLE001
+        return {"temperature": None, "seed": None}
+    return {"temperature": settings.get("temperature"), "seed": settings.get("seed")}
+
+
+def record_resume(out_dir: Path, loaded: int, discarded: int, discarded_errors: int) -> dict:
+    """Add one --resume to the run's cumulative count of re-run turns (audit V6) and return it.
+
+    ``turns_rerun`` counts the turns of unfinished cases that were dropped from the
+    checkpoint and run again; ``errored_turns_rerun`` the ones that had failed with
+    an error. Without this, "0 errors" in a resumed run holds by construction."""
+    path = out_dir / "resume.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
+        "resumes": 0, "turns_rerun": 0, "errored_turns_rerun": 0}
+    data["resumes"] += 1
+    data["turns_rerun"] += discarded
+    data["errored_turns_rerun"] += discarded_errors
+    data["last_turns_loaded"] = loaded
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
+
+
 def write_results(results: list[Result], cases_by_id: dict[str, Case], out_dir: Path, run_id: str, name: str, config: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "results.jsonl", "w", encoding="utf-8") as f:
         for r in results:
             f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
     summary = build_summary(results, cases_by_id, run_id, name)
+    resume_path = out_dir / "resume.json"
+    summary["resume"] = (json.loads(resume_path.read_text(encoding="utf-8")) if resume_path.exists()
+                         else {"resumes": 0, "turns_rerun": 0, "errored_turns_rerun": 0})
     (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "summary.md").write_text(summary_markdown(summary, results), encoding="utf-8")
     n_human = write_human_review(results, cases_by_id, out_dir)
@@ -1306,9 +1390,14 @@ async def main_async(args: argparse.Namespace) -> int:
               "turns": n_turns, "model": model_info, "judge_model": judge["model"] if judge else None,
               "judge_human": bool(args.judge_human), "started_at": run_id,
               "switches": {**{k: os.environ.get(k, "1") for k in ("SENIOCARE_SAFETY_LAYER", "SENIOCARE_PROFILE_IN_PROMPT")},
-                           "SENIOCARE_ARCH": os.environ.get("SENIOCARE_ARCH", "three_stage")},
+                           "SENIOCARE_ARCH": os.environ.get("SENIOCARE_ARCH", "three_stage"),
+                           # prompt-only safety arm (audit V1); acts only with SENIOCARE_SAFETY_LAYER=0
+                           "SENIOCARE_PROMPT_SAFETY": os.environ.get("SENIOCARE_PROMPT_SAFETY", "0")},
               "search_provider": _search_provider(), "turn_timeout_s": TURN_TIMEOUT_S,
-              "gpu_host": os.environ.get("EVAL_GPU_HOST", "colab-t4")}
+              "gpu_host": os.environ.get("EVAL_GPU_HOST", "colab-t4"),
+              # audit V6: what was actually sent and what actually served it
+              "sampling": sampling_sent(),
+              "model_server": model_server_info(model_info.get("model"))}
     if judge:
         print(f"  judge: {judge['model']}\n")
 
@@ -1338,10 +1427,17 @@ async def main_async(args: argparse.Namespace) -> int:
             if got and len(got) == (len(c.turns) if c.is_scenario else 1) and not any(r.error for r in got):
                 finished_cases.add(c.id)
                 results.extend(got)
-        print(f"  resume: {len(finished_cases)} cases already done, {len(results)} turns loaded\n")
+        kept = {id(r) for r in results}
+        dropped = [r for r in prior if id(r) not in kept]
+        resume = record_resume(out_dir, len(results), len(dropped), sum(1 for r in dropped if r.error))
+        print(f"  resume: {len(finished_cases)} cases already done, {len(results)} turns loaded, "
+              f"{len(dropped)} turns to re-run ({resume['turns_rerun']} re-run in total)\n")
         partial.write_text("".join(json.dumps(asdict(r), ensure_ascii=False) + "\n" for r in results), encoding="utf-8")
-    elif partial.exists():
-        partial.unlink()
+    else:
+        if partial.exists():
+            partial.unlink()
+        if (out_dir / "resume.json").exists():   # a fresh run starts its re-run count at zero
+            (out_dir / "resume.json").unlink()
     done = len(results)
     consecutive_errors = 0
     for case in cases:

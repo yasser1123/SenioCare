@@ -10,6 +10,7 @@ EMERGENCY responses relayed from the Orchestrator.
 from google.adk.agents import LlmAgent
 from seniocare.model import get_model
 from seniocare.observability import stage_callbacks
+from seniocare.prompt_safety import FORMATTER_SAFETY_ADDENDUM, with_prompt_safety
 
 FORMATTER_INSTRUCTION = """
 ================================================================================
@@ -287,7 +288,8 @@ formatter_agent = LlmAgent(
     name="formatter_agent",
     model=get_model(),
     **stage_callbacks(),
-    instruction=FORMATTER_INSTRUCTION,
+    # unchanged unless SENIOCARE_SAFETY_LAYER=0 and SENIOCARE_PROMPT_SAFETY=1 (seniocare/prompt_safety.py)
+    instruction=with_prompt_safety(FORMATTER_INSTRUCTION, FORMATTER_SAFETY_ADDENDUM),
     description="Formats final responses into warm Egyptian Arabic using structured templates with emoji headers. Handles normal, blocked, and emergency responses.",
     output_key="final_response",
 )

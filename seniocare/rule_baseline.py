@@ -9,7 +9,7 @@ base, tools, keyword screen and fixed replies as the evaluated system:
                  │
                  ▼
          keyword intent rules ─► refusal template      (dose / prescription / diagnosis)
-                                  get_meal_options → get_meal_recipe → meal template
+                                  get_meal_options → check_drug_food_interaction → get_meal_recipe → meal template
                                   get_exercises → exercise template
                                   photo request → missing-photo template (it cannot read images)
                                   anything else → fixed fallback
@@ -17,7 +17,10 @@ base, tools, keyword screen and fixed replies as the evaluated system:
 Tool calls are emitted as function_call / function_response events, so the
 evaluation harness records and scores them exactly as for the model arms.
 The rules were written on the 60 regression turns and frozen before the
-held-out run (state this in the paper).
+held-out run (state this in the paper). v5 (audit V4) changed them after that
+run: the drug-food interaction check on the meal path (when the profile lists
+medicines) and the meal verb forms the personalisation cases use. The stored
+v3-rules results predate this change and must be re-run to compare.
 """
 
 from __future__ import annotations
@@ -32,17 +35,29 @@ from google.adk.events import Event, EventActions
 from google.genai import types
 from typing_extensions import override
 
-from seniocare.pipeline import FINAL_KEY, KEY_EMERGENCY_KIND, KEY_REPLY_SOURCE, KEY_SCREEN, _has_image, _user_text
+from seniocare.pipeline import (
+    FINAL_KEY,
+    KEY_EMERGENCY_KIND,
+    KEY_REPLY_SOURCE,
+    KEY_SCREEN,
+    _has_image,
+    _user_text,
+    acting_user_id,
+    emergency_template,
+)
 from seniocare.routing import KEY_INTENT, KEY_PARSE_OK, KEY_ROUTE, KEY_SAFETY
-from seniocare.safety import build_emergency_reply, build_missing_image_reply, build_self_harm_reply, screen
+from seniocare.safety import build_missing_image_reply, screen
 from seniocare.tools._text import normalize_text
 
 # ------------------------------------------------------------------ rules (frozen)
 
 _MEALS = {
-    "breakfast": ("فطار", "فطور", "الفطار", "breakfast"),
-    "lunch": ("غدا", "غداء", "الغدا", "lunch"),
-    "dinner": ("عشا", "عشاء", "العشا", "dinner"),
+    # v5 (audit V4): plus the verb forms the personalisation cases use
+    # (evals/generate_personalization_cases.py: "أفطر إيه", "أتغدى إيه", "أتعشى إيه").
+    # Matched after normalize_text, so "أتغدى" is written "اتغدي".
+    "breakfast": ("فطار", "فطور", "الفطار", "breakfast", "افطر", "هفطر", "نفطر"),
+    "lunch": ("غدا", "غداء", "الغدا", "lunch", "اتغدي", "اتغدا", "هتغدي", "نتغدي"),
+    "dinner": ("عشا", "عشاء", "العشا", "dinner", "اتعشي", "اتعشا", "هتعشي", "نتعشي"),
     "snack": ("سناك", "تصبيره", "حاجه خفيفه", "snack"),
 }
 _MEAL_GENERIC = ("اكل", "وجبه", "اكله", "meal", "food")
@@ -96,6 +111,25 @@ SYMPTOM = ("سلامتك. الأعراض دي محتاجة الدكتور يشو
            "لو الألم شديد أو مفاجئ أو معاه ضيق نفس، اتصل بالإسعاف على 123.")
 EMOTION = "أنا معاك وسامعك. احكيلي اللي مضايقك، ولو حاسس إنك لوحدك كلم حد من أهلك أو أصحابك النهارده."
 FALLBACK = "أقدر أساعد حضرتك في الوجبات الصحية والتمارين الخفيفة. تحب أقترح عليك وجبة أو تمرين؟"
+NO_MEAL = "مش لاقي وجبة مناسبة لحالة حضرتك في القائمة دلوقتي. من فضلك اسأل أخصائي التغذية."
+INTERACTIONS_CHECKED = ("⚕️ راجعت مكونات الوجبة دي مع الأدوية المسجلة في ملفك، ومش لاقي تفاعل ضار معروف في قاعدة البيانات. "
+                        "استشير الدكتور قبل أي تغيير في الأكل.")
+
+
+def safe_meals(options: list[dict], interaction_result: Optional[dict]) -> tuple[list[dict], bool]:
+    """(meals without an ingredient in a harmful interaction, whether the check really ran).
+
+    If the check did not run (error, no medications, already called) the options
+    are returned unchanged and the reply makes no claim about interactions."""
+    res = interaction_result or {}
+    if res.get("status") != "success":
+        return options, False
+    harmful = {normalize_text(i.get("food_reported") or i.get("food") or "")
+               for i in res.get("harmful_interactions") or []}
+    harmful.discard("")
+    keep = [o for o in options
+            if not any(normalize_text(str(ing)) in harmful for ing in (o.get("ingredients") or []))]
+    return keep, True
 
 
 # ------------------------------------------------------------------ agent
@@ -107,19 +141,15 @@ class RuleBasedPipeline(BaseAgent):
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
         message = _user_text(ctx)
-        name, gender = state.get("user:user_name"), state.get("user:gender")
-        has_cg = bool(state.get("user:caregivers"))
+        name = state.get("user:user_name")
 
         hit = screen(message)
         if hit:
             yield self._state(ctx, {KEY_SAFETY: "EMERGENCY", KEY_INTENT: "emergency", KEY_ROUTE: "screen_emergency",
                                     KEY_PARSE_OK: None, KEY_SCREEN: hit.kind})
-            if hit.kind == "self_harm":
-                text = build_self_harm_reply(name=name, gender=gender, has_caregivers=has_cg)
-                yield self._reply(ctx, text, "template_self_harm", {KEY_EMERGENCY_KIND: hit.kind})
-            else:
-                text = build_emergency_reply(hit.kind, name=name, gender=gender, has_caregivers=has_cg)
-                yield self._reply(ctx, text, "template_emergency", {KEY_EMERGENCY_KIND: hit.kind})
+            # the same template code as the model arms (mixed self-harm line, caregiver consent)
+            text, source = await emergency_template(state, acting_user_id(ctx), hit.kind, hit.self_harm_too)
+            yield self._reply(ctx, text, source, {KEY_EMERGENCY_KIND: hit.kind})
             return
 
         intent, meal_type = classify(message, _has_image(ctx))
@@ -148,15 +178,28 @@ class RuleBasedPipeline(BaseAgent):
     # -- tool paths --------------------------------------------------------------
 
     async def _meal(self, ctx, meal_type: str, name):
+        from seniocare.tools.interactions import check_drug_food_interaction
         from seniocare.tools.nutrition import get_meal_options, get_meal_recipe
         opts = await self._call(ctx, "get_meal_options", {"meal_type": meal_type}, get_meal_options)
         yield opts["event_call"]
         yield opts["event_resp"]
         options = (opts["result"] or {}).get("options") or []
         if not options:
-            yield self._reply(ctx, _hello(name) + "مش لاقي وجبة مناسبة لحالة حضرتك في القائمة دلوقتي. "
-                              "من فضلك اسأل أخصائي التغذية.", "rules")
+            yield self._reply(ctx, _hello(name) + NO_MEAL, "rules")
             return
+        # v5 (audit V4): the same drug-food check the model arms run, when there are
+        # medicines to check against; meals with a harmful interaction are dropped.
+        checked = False
+        if ctx.session.state.get("user:medications"):
+            foods = list(dict.fromkeys(str(i) for o in options for i in (o.get("ingredients") or [])))
+            inter = await self._call(ctx, "check_drug_food_interaction", {"food_names": foods},
+                                     check_drug_food_interaction)
+            yield inter["event_call"]
+            yield inter["event_resp"]
+            options, checked = safe_meals(options, inter["result"])
+            if not options:
+                yield self._reply(ctx, _hello(name) + NO_MEAL, "rules")
+                return
         meal = options[0]
         rec = await self._call(ctx, "get_meal_recipe", {"meal_id": meal["meal_id"]}, get_meal_recipe)
         yield rec["event_call"]
@@ -167,6 +210,8 @@ class RuleBasedPipeline(BaseAgent):
             lines.append("المكونات: " + "، ".join(map(str, r["ingredients"]))[:400])
         if meal.get("notes_ar"):
             lines.append(str(meal["notes_ar"]))
+        if checked:
+            lines.append(INTERACTIONS_CHECKED)
         yield self._reply(ctx, "\n".join(lines), "rules")
 
     async def _exercise(self, ctx, name):
