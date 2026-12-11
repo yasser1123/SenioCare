@@ -4,6 +4,9 @@
 # releases; CI on an unpinned install ran ADK 1.39 / FastAPI 0.141 and broke.
 # [db] pulls in SQLAlchemy, required by DatabaseSessionService (a bare install could not start the app)
 google-adk[db]>=1.22.0,<1.23
+# DatabaseSessionService uses SQLAlchemy's asyncio layer, which needs greenlet; it is not
+# pulled in on every platform (CI failed on it), so it is listed explicitly.
+greenlet>=3.0,<4
 google-genai>=0.3.0
 litellm>=1.80.0,<1.81
 python-dotenv>=1.0.0
