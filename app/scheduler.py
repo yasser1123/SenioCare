@@ -6,7 +6,7 @@ Uses APScheduler to trigger periodic health report generation.
 Reports are generated for all users who have had recent activity.
 After generation, FCM push notifications are sent to linked caregivers.
 
-Schedule:
+Schedule (Africa/Cairo time since v5, E1; before, the server's local zone):
   - Daily reports:   Every day at 23:00
   - Weekly reports:  Every Sunday at 23:00
   - Monthly reports: 1st of each month at 23:00
@@ -22,6 +22,17 @@ import uuid
 from datetime import datetime
 
 logger = logging.getLogger("seniocare.scheduler")
+
+# The users are in Egypt; a server in another zone (Colab, a cloud VM on UTC)
+# used to send the "23:00" reports at the wrong local time (E1, v5).
+SCHEDULER_TIMEZONE = "Africa/Cairo"
+
+
+def _user_tag(user_id: str) -> str:
+    """Pseudonymous id for log lines (P11): never log the raw user id."""
+    from seniocare.observability import hash_user_id
+
+    return hash_user_id(user_id) or "-"
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +108,14 @@ async def _get_user_caregivers(user_id: str) -> tuple[str, list[dict]]:
         return elder_name, caregivers
 
     except Exception as e:
-        logger.warning(f"Could not read caregivers for {user_id}: {e}")
+        logger.warning(f"Could not read caregivers for user {_user_tag(user_id)}: {e}")
         return "المستخدم", []
+
+
+def _data_processing_allowed(user_id: str) -> bool:
+    from app.privacy import data_processing_allowed
+
+    return data_processing_allowed(user_id)
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +139,10 @@ async def _generate_scheduled_reports(report_type: str) -> None:
     )
 
     for user_id in user_ids:
+        # A user who withdrew data_processing consent gets no scheduled report (P6, v5)
+        if not await asyncio.to_thread(_data_processing_allowed, user_id):
+            logger.info(f"[Scheduler] data_processing withdrawn; skipping {report_type} report")
+            continue
         try:
             # Step 1: Generate the report
             result = await generate_report(
@@ -130,7 +151,7 @@ async def _generate_scheduled_reports(report_type: str) -> None:
             )
             report_id = result.get("report_id", "unknown")
             logger.info(
-                f"[Scheduler] {report_type} report generated for {user_id}: "
+                f"[Scheduler] {report_type} report generated for user {_user_tag(user_id)}: "
                 f"{report_id}"
             )
 
@@ -149,24 +170,24 @@ async def _generate_scheduled_reports(report_type: str) -> None:
                         elder_user_id=user_id,
                     )
                     logger.info(
-                        f"[Scheduler] Notifications for {user_id}: "
+                        f"[Scheduler] Notifications for user {_user_tag(user_id)}: "
                         f"{notif_result.get('sent', 0)} sent, "
                         f"{notif_result.get('failed', 0)} failed"
                     )
                 else:
                     logger.info(
-                        f"[Scheduler] No caregivers for {user_id} — skipping notification"
+                        f"[Scheduler] No caregivers for user {_user_tag(user_id)} — skipping notification"
                     )
 
             except Exception as ne:
                 logger.warning(
-                    f"[Scheduler] Notification failed for {user_id}: {ne}"
+                    f"[Scheduler] Notification failed for user {_user_tag(user_id)}: {ne}"
                 )
 
         except Exception as e:
             logger.error(
                 f"[Scheduler] Failed to generate {report_type} report "
-                f"for {user_id}: {e}"
+                f"for user {_user_tag(user_id)}: {e}"
             )
 
 
@@ -175,6 +196,31 @@ async def _generate_scheduled_reports(report_type: str) -> None:
 # ---------------------------------------------------------------------------
 
 _scheduler = None
+
+
+def build_scheduler():
+    """The configured, not yet started, scheduler (APScheduler 3.x API; pinned <4).
+
+    The timezone is set on the scheduler AND on every trigger: a CronTrigger
+    built on its own uses the machine's local zone, whatever the scheduler says."""
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from apscheduler.triggers.cron import CronTrigger
+
+    scheduler = AsyncIOScheduler(timezone=SCHEDULER_TIMEZONE)
+    jobs = (
+        ("daily", dict(hour=23, minute=0)),                      # every day at 23:00
+        ("weekly", dict(day_of_week="sun", hour=23, minute=0)),  # every Sunday at 23:00
+        ("monthly", dict(day=1, hour=23, minute=0)),             # 1st of each month at 23:00
+    )
+    for report_type, when in jobs:
+        scheduler.add_job(
+            _generate_scheduled_reports,
+            CronTrigger(timezone=SCHEDULER_TIMEZONE, **when),
+            args=[report_type],
+            id=f"{report_type}_reports",
+            replace_existing=True,
+        )
+    return scheduler
 
 
 def setup_scheduler() -> None:
@@ -188,44 +234,14 @@ def setup_scheduler() -> None:
         return  # Already running
 
     try:
-        from apscheduler.schedulers.asyncio import AsyncIOScheduler
-        from apscheduler.triggers.cron import CronTrigger
+        _scheduler = build_scheduler()
     except ImportError:
         logger.warning(
             "[Scheduler] APScheduler not installed. "
-            "Run: pip install apscheduler\n"
+            "Run: pip install 'apscheduler<4'\n"
             "Scheduled reports will not run."
         )
         return
-
-    _scheduler = AsyncIOScheduler()
-
-    # Daily report at 23:00
-    _scheduler.add_job(
-        _generate_scheduled_reports,
-        CronTrigger(hour=23, minute=0),
-        args=["daily"],
-        id="daily_reports",
-        replace_existing=True,
-    )
-
-    # Weekly report every Sunday at 23:00
-    _scheduler.add_job(
-        _generate_scheduled_reports,
-        CronTrigger(day_of_week="sun", hour=23, minute=0),
-        args=["weekly"],
-        id="weekly_reports",
-        replace_existing=True,
-    )
-
-    # Monthly report on 1st of each month at 23:00
-    _scheduler.add_job(
-        _generate_scheduled_reports,
-        CronTrigger(day=1, hour=23, minute=0),
-        args=["monthly"],
-        id="monthly_reports",
-        replace_existing=True,
-    )
 
     _scheduler.start()
     logger.info("[Scheduler] Report scheduler started")
