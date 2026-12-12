@@ -10,10 +10,13 @@ import uuid
 from datetime import datetime
 
 from google.adk.tools import ToolContext
+
+from seniocare.identity import acting_user_id
+from seniocare.tools._guards import already_called_this_turn, mark_called
 from seniocare.data.database import get_connection
 
 
-async def store_medical_report(
+def store_medical_report(
     report_type: str,
     key_findings: list,
     lab_values: dict,
@@ -39,15 +42,20 @@ async def store_medical_report(
     Returns:
         dict: Confirmation with report_id and storage status.
     """
-    # Prevent multiple calls in the same turn
-    if tool_context.state.get("_store_report_tool_called"):
+    # Prevent multiple calls in the same turn (per-turn guard, AUDIT C-04)
+    if already_called_this_turn(tool_context.state, "_store_report_tool_called"):
         return {
             "status": "already_called",
             "message": "تم حفظ التقرير الطبي بالفعل. استخدم النتيجة السابقة.",
         }
-    tool_context.state["_store_report_tool_called"] = True
+    mark_called(tool_context.state, "_store_report_tool_called")
 
-    user_id = tool_context.state.get("user:user_id", "unknown")
+    # The session's authenticated user, never user:user_id from state (P2, v5):
+    # a client can write state, and the report would land in another user's record.
+    user_id = acting_user_id(tool_context)
+    if not user_id:
+        return {"status": "error", "error_message": "no authenticated user for this session",
+                "stored_in_db": False}
     report_id = f"RPT_{uuid.uuid4().hex[:12]}"
 
     try:

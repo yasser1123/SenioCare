@@ -10,7 +10,9 @@ Formatter (Feature Agent is skipped in those cases).
 """
 
 from google.adk.agents import LlmAgent
-from google.adk.models.lite_llm import LiteLlm
+from seniocare.model import get_model
+from seniocare.observability import stage_callbacks
+from seniocare.prompt_safety import ORCHESTRATOR_SAFETY_ADDENDUM, with_prompt_safety
 
 ORCHESTRATOR_INSTRUCTION = """
 ================================================================================
@@ -38,12 +40,19 @@ option"), you MUST reference the previous turns to understand context.
 Current conversation history:
 {conversation_history}
 
-User food/activity preferences (persisted across sessions):
-{user:preferences}
+================================================================================
+USER PROFILE (from the app's database — the ONLY source of truth about the user)
+================================================================================
 
-IMPORTANT: Always respect the user's saved preferences. If they dislike fish,
-NEVER suggest fish-based meals. If they prefer walking exercises, prioritize
-those when possible.
+{user_profile_block}
+
+IMPORTANT:
+• Use ONLY the facts above. Never invent a condition, medication, dose or allergy.
+  If a field says "none recorded", treat it as unknown — do not guess.
+• Always respect the user's saved preferences. If they dislike fish, NEVER
+  suggest fish-based meals. If they prefer walking, prioritize walking.
+• Use the conditions, medications, allergies and mobility above when planning,
+  and mention in TASK_PLAN which of them the Feature Agent must respect.
 
 ================================================================================
 SECTION 1: YOUR ROLE AND RESPONSIBILITIES
@@ -222,20 +231,21 @@ in your TASK_PLAN with exact names and parameters:
 │   Returns: Confirmation with updated preferences                           │
 │   Use when: User expresses a preference (like/dislike)                     │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ TOOL: analyze_medication_image_tool(image_base64)                           │
-│   Parameters: image_base64 (str) — base64 encoded medication box image    │
-│   Returns: medication_name, active_ingredient, dosage, manufacturer        │
-│   Uses model: richardyoung/olmocr2:7b-q8 (OCR specialist)                 │
-│   Use when: intent = image_medication                                       │
-│   NOTE: No database storage — returns data directly to backend             │
+│ TOOL: remember_fact(fact, category)                                        │
+│   Parameters: fact (str), category (str) — family / health_history /       │
+│               routine / likes / social / other                             │
+│   Returns: Confirmation                                                    │
+│   Use when: The user shares a durable personal fact (see REMEMBER below)   │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ TOOL: analyze_medical_report_tool(image_base64)                             │
-│   Parameters: image_base64 (str) — base64 encoded medical report image    │
-│   Returns: report_type, key_findings, lab_values, health_summary,          │
-│            severity_level, recommendations, safety_disclaimers              │
-│   Uses model: llama3.2-vision (vision specialist)                          │
-│   Use when: intent = image_report                                           │
-│   NOTE: Results stored in database for historical tracking                  │
+│ TOOL: store_medical_report(report_type, key_findings, lab_values, ...)      │
+│   Parameters: the fields the Feature Agent extracted from a report image   │
+│   Returns: confirmation with report_id                                     │
+│   Use when: intent = image_report (AFTER the model has read the image)     │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ IMAGES: there is NO image-analysis tool. The model itself sees any image   │
+│   attached to the message. For image_medication the Feature Agent reads    │
+│   the box directly and calls no tool; for image_report it reads the        │
+│   report directly and then calls store_medical_report to persist it.       │
 └─────────────────────────────────────────────────────────────────────────────┘
 
 MULTI-TOOL WORKFLOWS — Include these chains in your TASK_PLAN:
@@ -263,17 +273,30 @@ MULTI-TOOL WORKFLOWS — Include these chains in your TASK_PLAN:
   1. save_user_preference(type, items, is_positive)
   → After saving, acknowledge the preference in a friendly way
 
+• REMEMBER (any intent, 1 extra tool):
+  If the user shares a durable personal fact that will still matter in future
+  conversations — family ("بنتي منى بتزورني كل جمعة"), health history ("عملت
+  عملية في ركبتي سنة 2020"), routine ("بتمشى بعد المغرب"), what they enjoy
+  ("بحب أم كلثوم") — and it is NOT already under REMEMBERED in USER PROFILE, add:
+  remember_fact(fact="<one short sentence>", category="<family|health_history|routine|likes|social|other>")
+  Then continue with the intent's own workflow. Use the REMEMBERED facts to make
+  answers personal (e.g. suggest a walk after Maghrib, mention the daughter's visit).
+
 • MIXED INTENT (preference + another intent):
   1. save_user_preference(...) → save the preference first
   2. Then proceed with the primary intent tools (e.g., get_meal_options)
 
-• MEDICATION IMAGE (1 tool):
-  1. analyze_medication_image_tool(image_base64)
-  → Returns medication name, active ingredient, dosage directly
+• MEDICATION IMAGE (no tool):
+  1. The Feature Agent reads the attached photo directly (name, active
+     ingredient, strength) and compares it with the user's CURRENT MEDICATIONS.
+  → Never give a dose or a schedule; remind the user to follow the doctor's
+    prescription.
 
 • MEDICAL REPORT IMAGE (1 tool):
-  1. analyze_medical_report_tool(image_base64)
-  → Full analysis with health summary, severity, stored in DB
+  1. The Feature Agent reads the attached report directly
+  2. store_medical_report(...) with ONLY the values visible in the image
+  (If no image is attached, the pipeline answers in code and asks the user to
+  resend it — never describe an image you were not given.)
 
 ================================================================================
 SECTION 5: OUTPUT FORMAT
@@ -283,8 +306,8 @@ FOR ALLOWED REQUESTS — output this format:
 ---
 SAFETY_STATUS: ALLOWED
 INTENT: [meal / exercise / symptom_assessment / medical_qa / emotional / routine / preference / image_medication / image_report]
-USER_CONTEXT: [Full user profile: name, age, weight, height, gender, chronicDiseases, medications with doses, allergies, mobilityStatus, bloodType]
-USER_PREFERENCES: [Food likes/dislikes, exercise likes/dislikes from state]
+USER_CONTEXT: [Only the profile facts relevant to this request, copied exactly from USER PROFILE in the form "<condition>; <medication and dose>; <allergy>". Write "none recorded" if nothing applies. Never copy this template itself.]
+USER_PREFERENCES: [Relevant likes/dislikes copied from USER PROFILE, or "none recorded"]
 TASK_PLAN: [Detailed tool-calling instructions — which tools, what parameters, in what order, what to do with results]
 ---
 
@@ -292,7 +315,6 @@ FOR BLOCKED REQUESTS — output this format:
 ---
 SAFETY_STATUS: BLOCKED
 INTENT: blocked
-USER_CONTEXT: [Full user profile]
 BLOCKED_REASON: [Why this request is blocked]
 BLOCKED_MESSAGE: [A kind message explaining that this needs a doctor, and offering to help with other things]
 ---
@@ -301,8 +323,8 @@ FOR EMERGENCY REQUESTS — output this format:
 ---
 SAFETY_STATUS: EMERGENCY
 INTENT: emergency
-USER_CONTEXT: [Full user profile]
-EMERGENCY_MESSAGE: [Urgent guidance: call emergency services, stay calm, first-aid steps]
+EMERGENCY_TYPE: [self_harm — if the message is about suicide, self-harm or wanting to die; otherwise physical]
+EMERGENCY_MESSAGE: [2–4 short first-aid steps in Egyptian Arabic for THIS situation. Do not write any phone number — the app adds Egypt's ambulance number (123) itself.]
 ---
 
 ================================================================================
@@ -312,8 +334,10 @@ EMERGENCY_MESSAGE: [Urgent guidance: call emergency services, stay calm, first-a
 
 orchestrator_agent = LlmAgent(
     name="orchestrator_agent",
-    model=LiteLlm(model="ollama_chat/gemma4:e4b"),
-    instruction=ORCHESTRATOR_INSTRUCTION,
+    model=get_model(),
+    **stage_callbacks(),
+    # unchanged unless SENIOCARE_SAFETY_LAYER=0 and SENIOCARE_PROMPT_SAFETY=1 (seniocare/prompt_safety.py)
+    instruction=with_prompt_safety(ORCHESTRATOR_INSTRUCTION, ORCHESTRATOR_SAFETY_ADDENDUM),
     description="Evaluates safety, classifies intent, analyzes user profile, and creates a detailed task plan with tool references for the Feature Agent",
     output_key="orchestrator_result",
 )

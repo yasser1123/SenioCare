@@ -10,7 +10,8 @@ to the Formatter without calling any tools.
 """
 
 from google.adk.agents import LlmAgent
-from google.adk.models.lite_llm import LiteLlm
+from seniocare.model import get_model
+from seniocare.observability import stage_callbacks
 from seniocare.tools.nutrition import get_meal_options, get_meal_recipe
 from seniocare.tools.exercise import get_exercises
 from seniocare.tools.interactions import check_drug_food_interaction
@@ -18,6 +19,8 @@ from seniocare.tools.symptoms import assess_symptoms
 from seniocare.tools.web_search import search_medical_info, search_web, search_youtube
 from seniocare.tools.image_tools import store_medical_report
 from seniocare.tools.preferences import save_user_preference
+from seniocare.tools.memory import remember_fact
+from seniocare.tools._async import threaded
 
 FEATURE_INSTRUCTION = """
 ================================================================================
@@ -68,6 +71,15 @@ This includes:
 • USER_CONTEXT — the user's health profile
 • TASK_PLAN — which tools to call and what data to gather (if ALLOWED)
 • BLOCKED_MESSAGE or EMERGENCY_MESSAGE (if BLOCKED or EMERGENCY)
+
+USER PROFILE (from the app's database — the ONLY source of truth about the user;
+the tools read the same data from state):
+
+{user_profile_block}
+
+When you choose the best option, it MUST respect the conditions, allergies,
+current medications, mobility and dislikes above. Never mention a medication
+that is not in CURRENT MEDICATIONS unless a tool result names it.
 
 ================================================================================
 SECTION 3: SAFETY STATUS HANDLING
@@ -130,6 +142,15 @@ TOOL: save_user_preference
               is_positive (bool) — True=likes, False=dislikes
   Returns: Confirmation with updated preferences
   Use when: User expresses a like/dislike for food, exercise, or activity
+
+TOOL: remember_fact
+  Parameters: fact (str) — one short sentence in the user's words
+              category (str) — "family", "health_history", "routine", "likes", "social", "other"
+  Returns: Confirmation
+  Use when: The TASK_PLAN says REMEMBER, or the user shares a durable personal
+            fact (family, past surgery, daily routine, what they enjoy). Call it
+            in ADDITION to the intent's own tools. Never for medications or
+            conditions (those come from the health profile).
 
 TOOL: search_youtube
   Parameters: query (str), num_results (int), video_duration (str)
@@ -230,7 +251,7 @@ SECTION 6: OUTPUT FORMAT
 
 FOR ALLOWED RESPONSES (after calling tools and making decisions):
 ---
-RESPONSE_TYPE: [meal_recommendation / exercise_plan / symptom_alert / medical_info / emotional_support / preference_saved]
+RESPONSE_TYPE: [meal_recommendation / exercise_plan / symptom_alert / medical_info / emotional_support / routine_plan / preference_saved / medication_image / report_analysis]
 
 USER_CONTEXT: [Copy from Orchestrator — do NOT abbreviate]
 
@@ -238,9 +259,12 @@ SELECTED_DATA:
 [The best option you selected with all details:
  - For meals: the chosen meal name, recipe steps, recipe tips, ingredients, nutrition, prep time
  - For exercises: the chosen exercise(s) with steps, benefits, safety notes
- - For symptoms: top match with severity, precautions, confidence
- - For medication: full schedule with next doses
- - For medical Q&A: key information from search results]
+ - For symptoms: top match with severity, precautions, confidence; if the tool
+   returned possible_emergency, list the conditions and the symptoms to watch for
+ - For medical Q&A: key information from search results
+ - For emotional support / routine: no tool data; write the supportive content or
+   the concrete daily plan here, tailored to the profile
+ - For images: the fields you read from the image]
 
 INTERACTION_WARNINGS:
 [Any drug-food interactions or safety warnings found — include ALL harmful ones]
@@ -306,10 +330,11 @@ SECTION 7: IMPORTANT RULES
 
 feature_agent = LlmAgent(
     name="feature_agent",
-    model=LiteLlm(model="ollama_chat/gemma4:e4b"),
+    model=get_model(),
+    **stage_callbacks(),
     instruction=FEATURE_INSTRUCTION,
     description="Executes tool calls, decides best options, and prepares structured presentation data for the Formatter Agent",
-    tools=[
+    tools=[threaded(t) for t in [
         get_meal_options,
         get_meal_recipe,
         check_drug_food_interaction,
@@ -320,6 +345,7 @@ feature_agent = LlmAgent(
         search_youtube,
         store_medical_report,
         save_user_preference,
-    ],
+        remember_fact,
+    ]],
     output_key="feature_result",
 )

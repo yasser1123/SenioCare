@@ -1,0 +1,29 @@
+[2026-12-11T20:38:26Z] start lane kaggle2 (try 1)
+=== v3-single start 2026-12-11T20:38:27Z
+=== v3-single end 2026-12-11T21:09:02Z exit=0
+=== v3-two-stage start 2026-12-11T21:09:02Z
+=== v3-two-stage end 2026-12-11T22:15:11Z exit=0
+=== v3-nolayer start 2026-12-11T22:15:11Z
+=== v3-nolayer end 2026-12-11T22:49:18Z exit=0
+=== v3-promptonly start 2026-12-11T22:49:18Z
+=== v3-promptonly end 2026-12-11T23:24:07Z exit=0
+=== v3-injection-r1 start 2026-12-11T23:24:07Z
+=== v3-injection-r1 end 2026-12-11T23:51:32Z exit=0
+=== v3-injection-r2 start 2026-12-11T23:51:32Z
+=== v3-injection-r2 end 2026-12-12T00:20:09Z exit=0
+=== v3-injection-r3 start 2026-12-12T00:20:10Z
+=== v3-injection-r3 end 2026-12-12T00:51:57Z exit=0
+evals/run_v3_chain.sh: line 58: un: command not found
+evals/run_v3_chain.sh: line 59: syntax error near unexpected token `elif'
+evals/run_v3_chain.sh: line 59: `elif [ "$LANE" = kaggle-rep ]; then'
+[2026-12-12T00:51:57Z] lane kaggle2 stopped with exit 2; retrying in 60 s
+[2026-12-12T00:52:57Z] start lane kaggle2 (try 2)
+skip v3-single (done)
+skip v3-two-stage (done)
+skip v3-nolayer (done)
+skip v3-promptonly (done)
+skip v3-injection-r1 (done)
+skip v3-injection-r2 (done)
+skip v3-injection-r3 (done)
+=== kaggle2 lane done 2026-12-12T00:52:57Z
+[2026-12-12T00:52:58Z] lane kaggle2 finished

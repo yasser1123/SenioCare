@@ -1,14 +1,18 @@
 """User profile router — push/pull user health data via ADK user-scoped state."""
 
+import asyncio
 import uuid
+from collections import defaultdict
 
 from fastapi import APIRouter, HTTPException
 
-from app.config import session_service
+from app.config import APP_NAME, session_service
+from seniocare.profile import KEY_MEMORY_FACTS
 from app.schemas.profile import (
     UserProfileRequest,
     PartialProfileUpdate,
     CaregiverFCMRequest,
+    profile_state,
 )
 
 router = APIRouter(tags=["User Profile"])
@@ -36,29 +40,15 @@ async def set_user_profile(user_id: str, profile: UserProfileRequest):
         temp_session_id = f"_profile_setup_{uuid.uuid4().hex[:8]}"
 
         await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
-            state={
-                "user:user_id":         user_id,
-                "user:user_name":       profile.user_name,
-                "user:age":             profile.age,
-                "user:weight":          profile.weight,
-                "user:height":          profile.height,
-                "user:gender":          profile.gender,
-                "user:chronicDiseases": profile.chronicDiseases,
-                "user:allergies":       profile.allergies,
-                "user:medications":     [m.model_dump() for m in profile.medications],
-                "user:mobilityStatus":  profile.mobilityStatus,
-                "user:bloodType":       profile.bloodType,
-                "user:caregiver_ids":   profile.caregiver_ids,
-                "user:caregivers":      [c.model_dump() for c in profile.caregivers],
-            }
+            state=profile_state(user_id, profile),
         )
 
         # Clean up temp session — the user:-scoped state persists independently
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
@@ -85,7 +75,7 @@ async def get_user_profile(user_id: str):
     try:
         temp_session_id = f"_profile_read_{uuid.uuid4().hex[:8]}"
         session = await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
@@ -105,10 +95,11 @@ async def get_user_profile(user_id: str):
             "caregiver_ids":   session.state.get("user:caregiver_ids"),
             "caregivers":      session.state.get("user:caregivers"),
             "preferences":     session.state.get("user:preferences"),
+            "memory_facts":    session.state.get(KEY_MEMORY_FACTS) or [],
         }
 
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
@@ -156,13 +147,13 @@ async def sync_user_profile(user_id: str, updates: PartialProfileUpdate):
 
         temp_session_id = f"_profile_sync_{uuid.uuid4().hex[:8]}"
         await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
             state=state_updates,
         )
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
@@ -175,6 +166,55 @@ async def sync_user_profile(user_id: str, updates: PartialProfileUpdate):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to sync profile: {e}")
+
+
+# =========================================================================
+# LONG-TERM MEMORY (facts remembered from conversations)
+# =========================================================================
+
+
+async def _read_user_state(user_id: str) -> dict:
+    temp_session_id = f"_memory_read_{uuid.uuid4().hex[:8]}"
+    session = await session_service.create_session(app_name=APP_NAME, user_id=user_id, session_id=temp_session_id)
+    state = dict(session.state)
+    await session_service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=temp_session_id)
+    return state
+
+
+@router.get("/user-memory/{user_id}")
+async def get_user_memory(user_id: str):
+    """Facts the assistant remembered from this user's conversations (newest last)."""
+    try:
+        state = await _read_user_state(user_id)
+        facts = state.get(KEY_MEMORY_FACTS) or []
+        return {"success": True, "user_id": user_id, "count": len(facts), "facts": facts}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to read memory: {e}")
+
+
+@router.delete("/user-memory/{user_id}")
+async def delete_user_memory(user_id: str, index: int | None = None):
+    """Forget one remembered fact (by its index in GET /user-memory) or, without an index, all of them."""
+    try:
+        facts = list((await _read_user_state(user_id)).get(KEY_MEMORY_FACTS) or [])
+        if index is None:
+            removed, facts = len(facts), []
+        elif 0 <= index < len(facts):
+            facts.pop(index)
+            removed = 1
+        else:
+            raise HTTPException(status_code=404, detail=f"No fact at index {index}")
+
+        temp_session_id = f"_memory_write_{uuid.uuid4().hex[:8]}"
+        await session_service.create_session(
+            app_name=APP_NAME, user_id=user_id, session_id=temp_session_id, state={KEY_MEMORY_FACTS: facts},
+        )
+        await session_service.delete_session(app_name=APP_NAME, user_id=user_id, session_id=temp_session_id)
+        return {"success": True, "removed": removed, "count": len(facts)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to update memory: {e}")
 
 
 # =========================================================================
@@ -198,13 +238,26 @@ async def register_caregiver_fcm(request: CaregiverFCMRequest):
     user:caregivers as a list. If this caregiver already exists in the list,
     their data (especially fcm_token) is updated. Otherwise they are appended.
     """
+    elder_user_id = request.elder_user_id
+    # Two caregivers registering for the same elder at once used to race on
+    # the read-modify-write below and one registration was silently lost
+    # (AUDIT R-03). The lock is per elder and per process.
+    async with _caregiver_locks[elder_user_id]:
+        return await _register_caregiver_locked(request)
+
+
+# Per-elder locks (single-process; a multi-worker deployment needs a DB-level lock)
+_caregiver_locks: dict = defaultdict(asyncio.Lock)
+
+
+async def _register_caregiver_locked(request: CaregiverFCMRequest):
     try:
         elder_user_id = request.elder_user_id
 
         # Read the elder's current session state
         temp_session_id = f"_fcm_reg_{uuid.uuid4().hex[:8]}"
         session = await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=elder_user_id,
             session_id=temp_session_id,
         )
@@ -233,7 +286,7 @@ async def register_caregiver_fcm(request: CaregiverFCMRequest):
 
         # Clean up the read session
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=elder_user_id,
             session_id=temp_session_id,
         )
@@ -241,22 +294,20 @@ async def register_caregiver_fcm(request: CaregiverFCMRequest):
         # Write the updated caregivers list back to the elder's state
         write_session_id = f"_fcm_write_{uuid.uuid4().hex[:8]}"
         await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=elder_user_id,
             session_id=write_session_id,
             state={"user:caregivers": caregivers},
         )
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=elder_user_id,
             session_id=write_session_id,
         )
 
         action = "updated" if updated else "registered"
-        print(
-            f"[FCM] Caregiver {request.name} ({request.relationship}) "
-            f"{action} for elder {elder_user_id}"
-        )
+        # no names or raw user ids in logs (P11)
+        print(f"[FCM] Caregiver {action} ({len(caregivers)} on the alert list)")
 
         return {
             "success": True,
