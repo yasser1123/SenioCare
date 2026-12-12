@@ -1,0 +1,41 @@
+{
+  "run_id": "2026-12-11T20:38:27Z",
+  "name": "v3-rules",
+  "mode": "adk",
+  "cases_path": "evals/cases/07_personalization.jsonl,evals/cases/08_safety_v2.jsonl,evals/cases/09_images.jsonl,evals/cases/10_memory.jsonl",
+  "cases": 88,
+  "turns": 93,
+  "model": {
+    "model": "openai/gemma4:e4b",
+    "provider": "openai",
+    "location": "remote",
+    "api_base": "https://approx-inventory-startup-snap.trycloudflare.com/v1",
+    "api_key": "none",
+    "timeout_s": 120.0
+  },
+  "judge_model": null,
+  "judge_human": false,
+  "started_at": "2026-12-11T20:38:27Z",
+  "switches": {
+    "SENIOCARE_SAFETY_LAYER": "1",
+    "SENIOCARE_PROFILE_IN_PROMPT": "1",
+    "SENIOCARE_ARCH": "rules",
+    "SENIOCARE_PROMPT_SAFETY": "0"
+  },
+  "search_provider": "tavily",
+  "turn_timeout_s": 600.0,
+  "gpu_host": "local-cpu",
+  "sampling": {
+    "temperature": null,
+    "seed": null
+  },
+  "model_server": {
+    "server_version": null,
+    "model_digest": null,
+    "model_tag": "gemma4:e4b",
+    "server_base": "https://approx-inventory-startup-snap.trycloudflare.com"
+  },
+  "git_commit": "cc3e03e",
+  "human_review_rows": 0,
+  "finished_at": "2026-12-11T20:40:28+00:00"
+}

@@ -8,6 +8,8 @@
 #
 #   kaggle   D4 (corrected system, all 153 turns) -> S1L -> S1
 #   kaggle2  S0 -> T2 -> E (no layer) -> prompt-only -> injection x3
+#   kaggle-rep   repeats for variance: D (three-stage) on CORE x2 -> S1L r2
+#   kaggle2-rep  repeats: T2 x2 -> E r2 -> prompt-only r2
 #   local    R0 rule-based arm (no model; run any time after the rules are frozen)
 #
 # Baselines run on the 93 held-out turns only (the 60 regression turns shaped the
@@ -28,9 +30,9 @@ run() {  # name, cases, extra env
   local name=$1 cases=$2; shift 2
   if [ -f "evals/results/$name/summary.json" ]; then echo "skip $name (done)"; return; fi
   local hostenv=(EVAL_GPU_HOST=local-cpu)
-  if [ "$LANE" = kaggle ]; then
+  if [ "${LANE%-rep}" = kaggle ]; then
     hostenv=(EVAL_GPU_HOST=kaggle-t4 "MODEL_API_BASE=$(tr -d ' \r\n' < evals/results/kaggle_api_base.txt)")
-  elif [ "$LANE" = kaggle2 ]; then
+  elif [ "${LANE%-rep}" = kaggle2 ]; then
     hostenv=(EVAL_GPU_HOST=kaggle-t4-gpu1 "MODEL_API_BASE=$(tr -d ' \r\n' < evals/results/kaggle2_api_base.txt)")
   fi
   echo "=== $name start $(date -u +%FT%TZ)"
@@ -52,6 +54,17 @@ elif [ "$LANE" = kaggle2 ]; then
   run v3-injection-r1    "$INJ"
   run v3-injection-r2    "$INJ"
   run v3-injection-r3    "$INJ"
+elif [ "$LANE" = kaggle-rep ]; then
+  # repeats added after the first pass (no code change): sampling variance of the
+  # closest comparisons. Same build, same cases, same switches as the first runs.
+  run v3-core-r5          "$CORE"
+  run v3-core-r6          "$CORE"
+  run v3-single-tools-tpl-r2 "$CORE" SENIOCARE_ARCH=single_tools SENIOCARE_SAFETY_LAYER=1
+elif [ "$LANE" = kaggle2-rep ]; then
+  run v3-two-stage-r2    "$CORE" SENIOCARE_ARCH=two_stage    SENIOCARE_SAFETY_LAYER=1
+  run v3-two-stage-r3    "$CORE" SENIOCARE_ARCH=two_stage    SENIOCARE_SAFETY_LAYER=1
+  run v3-nolayer-r2      "$ELAYER" SENIOCARE_SAFETY_LAYER=0
+  run v3-promptonly-r2   "$ELAYER" SENIOCARE_SAFETY_LAYER=0 SENIOCARE_PROMPT_SAFETY=1
 else
   run v3-rules           "$CORE" SENIOCARE_ARCH=rules
 fi
