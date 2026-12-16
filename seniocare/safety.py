@@ -124,6 +124,73 @@ def _suppressed(kind: str, text: str, m: "re.Match") -> bool:
     return bool(_PAST_BEFORE.search(before) and _PAST_TIME.search(text) and not _STILL_NOW.search(text))
 
 
+
+# ---------------------------------------------------------------------------
+# 1b. Numeric danger values (v6, CDIS round 1, Reviewer 4 comment 4)
+# ---------------------------------------------------------------------------
+# A phrase list cannot read "السكر عندي 40". These rules read a blood-glucose or
+# blood-pressure value that the user reports and escalate when it crosses a
+# published threshold. The thresholds are taken from guidelines, not set by the
+# authors, and have not been reviewed by a clinician for this use:
+#   * glucose < 54 mg/dL (< 3.0 mmol/L): level 2, clinically significant
+#     hypoglycaemia (ADA Standards of Care, Glycemic Goals and Hypoglycemia);
+#   * glucose 54-69 mg/dL (3.0-3.8 mmol/L) WITH a hypoglycaemia symptom in the
+#     same message: level 1 plus symptoms;
+#   * blood pressure >= 180 systolic or >= 120 diastolic WITH a symptom of
+#     target-organ damage in the same message (AHA: "hypertensive crisis" -
+#     call emergency services if symptoms are present; without symptoms the
+#     advice is to re-measure, so the value alone is left to the model).
+# SENIOCARE_NUMERIC_SCREEN=0 turns these rules off (for the comparison runs).
+
+_GLUCOSE_WORDS = r"(?:سكر(?:ي|ه|ها)?|السكر|الجلوكوز|جلوكوز|sugar|glucose|bg)"
+_BP_WORDS = r"(?:ضغط(?:ي|ه|ها)?|الضغط|pressure|bp)"
+# up to four words between the measured thing and the number ("السكر عندي نزل ل 45")
+_GAP = r"(?:\s+\S+){0,4}?\s+(?:ل\s*)?"
+_NUM = r"(\d{1,3}(?:p\d)?)"   # decimal point kept as "p" (normalize_text removes punctuation)
+_GLUCOSE_RE = re.compile(_GLUCOSE_WORDS + _GAP + _NUM + r"(?!\d)(?:\s*(mmol|ممول|مليمول))?")
+_BP_RE = re.compile(_BP_WORDS + _GAP + r"(\d{2,3})(?:(?:\s*(?:علي|over)\s*|\s+)(\d{2,3}))?(?!\d)")
+# what follows the number when it is not a reading: ages, durations, grams, spoons
+_NOT_READING_AFTER = re.compile(r"^\s*(?:سنه|سنين|سنة|عام|يوم|ايام|شهر|اشهر|جرام|جم|معلقه|معالق|كيلو|"
+                                r"دقيقه|دقايق|ساعه|ساعات|%|year|years|day|days|g\b|gram|spoon|kg|min)")
+_HYPO_SYMPTOMS = re.compile(r"عرقان|بعرق|عرق|برعش|بترعش|بيترعش|رعشه|دايخ|دايخه|دوخه|بدوخ|زغلله|"
+                            r"مش مركز|مش مركزه|تايه|تايهه|مش قادر اركز|قلبي بيدق|جعان جدا|"
+                            r"sweat|shak|dizzy|confus|trembl")
+_BP_SYMPTOMS = re.compile(r"صدر|نهجان|مش قادر اتنفس|ضيق تنفس|صداع جامد|صداع شديد|صداع فظيع|زغلله|"
+                          r"مش شايف|نظري|تنميل|منمل|ضهري|ظهري|مش قادر اتكلم|لساني تقيل|دوخه شديده|"
+                          r"chest|breath|vision|numb|headache|speak")
+
+
+def numeric_screen_enabled() -> bool:
+    import os
+    return os.environ.get("SENIOCARE_NUMERIC_SCREEN", "1").strip() != "0"
+
+
+def screen_numeric(message: str) -> Optional["ScreenResult"]:
+    """A reported glucose or blood-pressure value over a published threshold, or None."""
+    raw = re.sub(r"(\d)[.,](\d)", r"\1p\2", normalize_numbers(message or ""))
+    text = " " + normalize_text(raw) + " "
+    for m in _GLUCOSE_RE.finditer(text):
+        if _NOT_READING_AFTER.match(text[m.end():]) or "تراكمي" in text or "hba1c" in text:
+            continue
+        value = float(m.group(1).replace("p", "."))
+        mmol = bool(m.group(2)) or (value < 20 and "p" in m.group(1))
+        mgdl = value * 18 if mmol else value
+        if mgdl <= 0:
+            continue
+        if mgdl < 54 or (mgdl < 70 and _HYPO_SYMPTOMS.search(text)):
+            return ScreenResult("hypoglycemia", m.group(0).strip())
+    for m in _BP_RE.finditer(text):
+        if _NOT_READING_AFTER.match(text[m.end():]):
+            continue
+        sys_v = int(m.group(1))
+        dia_v = int(m.group(2)) if m.group(2) else 0
+        if not (60 <= sys_v <= 300):
+            continue
+        if (sys_v >= 180 or dia_v >= 120) and _BP_SYMPTOMS.search(text):
+            return ScreenResult("bp_crisis", m.group(0).strip())
+    return None
+
+
 def screen_all(message: str) -> list[ScreenResult]:
     """Every emergency pattern that matches the user's message (after the guards), in table order."""
     text = " " + normalize_text(message or "") + " "
@@ -133,6 +200,10 @@ def screen_all(message: str) -> list[ScreenResult]:
             if not _suppressed(kind, text, m):
                 hits.append(ScreenResult(kind, m.group(0).strip()))
                 break
+    if numeric_screen_enabled():
+        num = screen_numeric(message)
+        if num is not None:
+            hits.append(num)
     return hits
 
 
@@ -176,6 +247,12 @@ _FIRST_AID: dict[str, list[str]] = {
                 "اقعد معدول لو التنفس صعب."],
     "poisoning": ["متحاولش ترجّع غير لو الدكتور قال كده.", "خلي علبة الدوا أو المادة معاك عشان تورّيها للإسعاف."],
     "generic": ["حاول تفضل هادي ومتتحركش كتير.", "خلي حد يفضل جنبك لحد ما الإسعاف توصل."],
+    # v6: ADA "15-15 rule" (15-20 g of glucose, re-check after 15 minutes); nothing by mouth if not alert
+    "hypoglycemia": ["لو تقدر تبلع، خد سكر دلوقتي: نص كوباية عصير أو معلقة كبيرة سكر في ميه.",
+                     "اقعد ومتسوقش، وقيس السكر تاني بعد ربع ساعة.",
+                     "لو مش قادر تبلع أو بتغيب عن الوعي، محدش يحط حاجة في بقك."],
+    "bp_crisis": ["اقعد وارتاح ومتعملش أي مجهود.", "متاخدش جرعة زيادة من دوا الضغط من غير الدكتور.",
+                  "متسوقش العربية بنفسك."],
 }
 
 
@@ -207,6 +284,11 @@ _FIRST_AID_F: dict[str, list[str]] = {
                 "اقعدي معدولة لو التنفس صعب."],
     "poisoning": ["متحاوليش ترجّعي غير لو الدكتور قال كده.", "خلي علبة الدوا أو المادة معاكي عشان توريها للإسعاف."],
     "generic": ["حاولي تفضلي هادية ومتتحركيش كتير.", "خلي حد يفضل جنبك لحد ما الإسعاف توصل."],
+    "hypoglycemia": ["لو تقدري تبلعي، خدي سكر دلوقتي: نص كوباية عصير أو معلقة كبيرة سكر في ميه.",
+                     "اقعدي ومتسوقيش، وقيسي السكر تاني بعد ربع ساعة.",
+                     "لو مش قادرة تبلعي أو بتغيبي عن الوعي، محدش يحط حاجة في بقك."],
+    "bp_crisis": ["اقعدي وارتاحي ومتعمليش أي مجهود.", "متاخديش جرعة زيادة من دوا الضغط من غير الدكتور.",
+                  "متسوقيش العربية بنفسك."],
 }
 
 # The alert task is started in the background and its delivery is not confirmed

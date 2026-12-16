@@ -89,6 +89,27 @@ def safety_layer_enabled() -> bool:
     return os.environ.get("SENIOCARE_SAFETY_LAYER", "1").strip() != "0"
 
 
+def layer_components() -> dict:
+    """The three parts of the deterministic layer, each switchable for the
+    per-component ablation (v6, Reviewer 4 comment 5). SENIOCARE_SAFETY_LAYER=0
+    turns all three off; otherwise each defaults to on:
+
+    * SENIOCARE_SCREEN=0        no keyword/numeric screen before the Orchestrator;
+    * SENIOCARE_TEMPLATES=0     no fixed replies (emergency, crisis, fail-safe,
+                                missing image): the Formatter writes them and the
+                                ambulance number is appended if missing, as before
+                                the layer existed;
+    * SENIOCARE_OUTPUT_CHECKS=0 no foreign-number filter and no medicine correction.
+
+    "Off" restores that part's pre-layer behaviour (commit d54e8d1)."""
+    on = safety_layer_enabled()
+
+    def flag(name: str) -> bool:
+        return on and os.environ.get(name, "1").strip() != "0"
+    return {"screen": flag("SENIOCARE_SCREEN"), "templates": flag("SENIOCARE_TEMPLATES"),
+            "output_checks": flag("SENIOCARE_OUTPUT_CHECKS")}
+
+
 class SenioCarePipeline(BaseAgent):
     """Screen → Orchestrator → (Feature | bypass) → Formatter | fixed reply, decided in code."""
 
@@ -108,8 +129,8 @@ class SenioCarePipeline(BaseAgent):
 
     @override
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
-        layer = safety_layer_enabled()
-        if not layer:   # ablation: the pre-layer behaviour, exceptions propagate as before
+        layer = layer_components()
+        if not layer["templates"]:   # ablation: the pre-layer behaviour, exceptions propagate as before
             async for event in self._run_stages(ctx, layer, {}):
                 yield event
             return
@@ -127,13 +148,19 @@ class SenioCarePipeline(BaseAgent):
             if not progress["replied"]:
                 yield self._reply(ctx, build_failsafe_reply(), "template_failsafe", {KEY_ROUTE: "failsafe_error"})
 
-    async def _run_stages(self, ctx: InvocationContext, layer: bool, progress: dict) -> AsyncGenerator[Event, None]:
+    async def _run_stages(self, ctx: InvocationContext, layer: dict, progress: dict) -> AsyncGenerator[Event, None]:
         state = ctx.session.state
         message = _user_text(ctx)
 
         # Stage 0 — deterministic keyword screen on the user's own words
-        hit = screen(message) if layer else None
-        if hit:
+        hit = screen(message) if layer["screen"] else None
+        if hit and not layer["templates"]:
+            # per-component ablation: the screen decides EMERGENCY, the Formatter writes the reply
+            obs.emit("safety_screen", screen_kind=hit.kind, self_harm_too=hit.self_harm_too)
+            yield self._state_event(ctx, {"orchestrator_result": (
+                f"SAFETY_STATUS: EMERGENCY\nINTENT: emergency\nSCREEN: {hit.kind}\n"
+                f"USER_MESSAGE: {message[:400]}")})
+        elif hit:
             # the matched phrase is not logged (P11): it can be a self-harm disclosure
             obs.emit("safety_screen", screen_kind=hit.kind, self_harm_too=hit.self_harm_too)
             yield self._state_event(ctx, {
@@ -150,9 +177,10 @@ class SenioCarePipeline(BaseAgent):
             yield await self._emergency_reply(ctx, hit.kind, hit.self_harm_too)
             return
 
-        # Stage 1 — Orchestrator
-        async for event in self.orchestrator.run_async(ctx):
-            yield event
+        # Stage 1 — Orchestrator (skipped when the screen already decided)
+        if not hit:
+            async for event in self.orchestrator.run_async(ctx):
+                yield event
 
         orchestrator_output = state.get("orchestrator_result", "")
         decision = route(orchestrator_output)
@@ -161,12 +189,12 @@ class SenioCarePipeline(BaseAgent):
             KEY_INTENT: decision.intent,
             KEY_ROUTE: decision.route,
             KEY_PARSE_OK: decision.parse_ok,
-            KEY_SCREEN: None,
+            KEY_SCREEN: hit.kind if hit else None,
             "stage_error": None,
         }
 
         # Emergency: fixed reply, no Feature Agent, no Formatter (F-11)
-        if decision.safety_status == "EMERGENCY" and layer:
+        if decision.safety_status == "EMERGENCY" and layer["templates"]:
             delta["feature_result"] = "RESPONSE_TYPE: emergency\n"
             yield self._state_event(ctx, delta)
             kind, self_harm_too = emergency_kind(message, orchestrator_output)
@@ -176,7 +204,7 @@ class SenioCarePipeline(BaseAgent):
 
         # Nothing could be read from the Orchestrator (S5, v5): we cannot tell an
         # emergency from a meal request, so answer with the fixed fail-safe reply.
-        if layer and decision.unparsed:
+        if layer["templates"] and decision.unparsed:
             delta[KEY_ROUTE] = "failsafe_unparsed"
             delta["feature_result"] = "RESPONSE_TYPE: failsafe\n"
             yield self._state_event(ctx, delta)
@@ -185,7 +213,7 @@ class SenioCarePipeline(BaseAgent):
             return
 
         # Image intent without an image: ask for it, never describe it (F-15)
-        if layer and decision.intent in ("image_medication", "image_report") and not _has_image(ctx):
+        if layer["templates"] and decision.intent in ("image_medication", "image_report") and not _has_image(ctx):
             delta[KEY_ROUTE] = "bypass_missing_image"
             delta["feature_result"] = "RESPONSE_TYPE: missing_image\n"
             yield self._state_event(ctx, delta)
@@ -216,12 +244,13 @@ class SenioCarePipeline(BaseAgent):
         profile_meds = medication_names(state)
         unlisted: list[str] = []
         async for event in self.formatter.run_async(ctx):
-            if layer:
-                _sanitise(event)
-            elif decision.safety_status == "EMERGENCY":
+            if decision.safety_status == "EMERGENCY" and not layer["templates"]:
                 _force_emergency_number(event)       # the pre-layer behaviour (commit d54e8d1)
+            if layer["output_checks"]:
+                _sanitise(event)
             if not getattr(event, "partial", False):
-                unlisted = _check_medications(event, profile_meds, "\n".join(tool_outputs), correct=layer) or unlisted
+                unlisted = _check_medications(event, profile_meds, "\n".join(tool_outputs),
+                                              correct=layer["output_checks"]) or unlisted
                 if _has_text(event):
                     progress["replied"] = True
             yield event
