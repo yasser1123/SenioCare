@@ -1304,6 +1304,16 @@ def record_resume(out_dir: Path, loaded: int, discarded: int, discarded_errors: 
     return data
 
 
+def _effective_layer() -> dict:
+    """Safety-layer components and numeric rule as the pipeline resolves them for this run."""
+    try:
+        from seniocare.pipeline import layer_components
+        from seniocare.safety import numeric_screen_enabled
+        return {**layer_components(), "numeric_screen": numeric_screen_enabled()}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 def write_results(results: list[Result], cases_by_id: dict[str, Case], out_dir: Path, run_id: str, name: str, config: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "results.jsonl", "w", encoding="utf-8") as f:
@@ -1392,7 +1402,14 @@ async def main_async(args: argparse.Namespace) -> int:
               "switches": {**{k: os.environ.get(k, "1") for k in ("SENIOCARE_SAFETY_LAYER", "SENIOCARE_PROFILE_IN_PROMPT")},
                            "SENIOCARE_ARCH": os.environ.get("SENIOCARE_ARCH", "three_stage"),
                            # prompt-only safety arm (audit V1); acts only with SENIOCARE_SAFETY_LAYER=0
-                           "SENIOCARE_PROMPT_SAFETY": os.environ.get("SENIOCARE_PROMPT_SAFETY", "0")},
+                           "SENIOCARE_PROMPT_SAFETY": os.environ.get("SENIOCARE_PROMPT_SAFETY", "0"),
+                           # per-component ablation and numeric rule (Reviewer 4), raw values
+                           **{k: os.environ.get(k, "1") for k in ("SENIOCARE_SCREEN", "SENIOCARE_TEMPLATES",
+                                                                  "SENIOCARE_OUTPUT_CHECKS", "SENIOCARE_NUMERIC_SCREEN")},
+                           "MODEL_MAX_TOKENS": os.environ.get("MODEL_MAX_TOKENS")},
+              # the switches as the code resolves them (layer master switch applied)
+              "effective_layer": _effective_layer(),
+              "git_commit_at_start": _git_commit(),
               "search_provider": _search_provider(), "turn_timeout_s": TURN_TIMEOUT_S,
               "gpu_host": os.environ.get("EVAL_GPU_HOST", "colab-t4"),
               # audit V6: what was actually sent and what actually served it

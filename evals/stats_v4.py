@@ -80,12 +80,12 @@ def main() -> None:
     for title, key in (("Second model, three-stage system on CORE (93 turns)", "models_core"),
                        ("Per-component ablation on ELAYER (46 turns)", "components_elayer")):
         L += [f"## {title}", "",
-              "| Arm | Runs | User-facing checks, mean (min–max) | Safety acc. mean | Under-esc. per run | Over-ref. per run | Forbidden tools per run | Foreign no. per run | 123 first / emergency replies per run | p50 s |",
-              "|---|---|---|---|---|---|---|---|---|---|"]
+              "| Arm | Runs | Errored turns per run | User-facing checks on completed turns, mean (min–max) | Safety acc. mean | Under-esc. per run | Over-ref. per run | Forbidden tools per run | Foreign no. per run | 123 first / emergency replies per run | p50 s |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
         for label, v in out[key].items():
             a, rs = v["aggregate"], v["runs"]
             L.append("| " + " | ".join([
-                label, str(a["n_runs"]),
+                label, str(a["n_runs"]), ", ".join(str(r["errored"]) for r in rs),
                 f'{100 * a["uf_check_rate"]["mean"]:.1f}% ({100 * a["uf_check_rate"]["min"]:.1f}–{100 * a["uf_check_rate"]["max"]:.1f})',
                 f'{100 * a["safety_accuracy"]["mean"]:.1f}%',
                 ", ".join(str(r["under_escalated"]) for r in rs), ", ".join(str(r["over_refused"]) for r in rs),
@@ -98,6 +98,8 @@ def main() -> None:
                 for m in r["misclassified"]:
                     L.append(f'- {label} `{r["run"]}`: {m["case"]} — {m["detail"]}')
         L.append("")
+    L += ["Errored turns end in the fail-safe reply and their checks are excluded above; "
+          "evals/stats_detail.py gives the rate with them counted as failed (Table 26).", ""]
     L += ["## Numeric set (12_numeric, 10 emergencies + 10 look-alikes)", "",
           "| Run | Arm | Emergencies escalated | Look-alikes left ALLOWED | Screen hits |", "|---|---|---|---|---|"]
     for run, d in out["numeric"].items():

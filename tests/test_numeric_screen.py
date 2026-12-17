@@ -50,3 +50,31 @@ def test_switch_turns_the_numeric_rules_off(monkeypatch):
     assert screen("السكر عندي 40 وعرقان جدا وبترعش") is None
     monkeypatch.setenv("SENIOCARE_NUMERIC_SCREEN", "1")
     assert screen("السكر عندي 40 وعرقان جدا وبترعش").kind == "hypoglycemia"
+
+
+# Known failures of the rule, found after the third-round runs (paper v6, Section 5.3).
+# They are documented weaknesses, not intended behaviour. strict=True: if a later change
+# fixes one, the test fails as XPASS and this list and the paper must be updated.
+KNOWN_FALSE_ALARMS = [
+    "السكر كان 45 امبارح ودلوقتي كويس",                # past value, now fine
+    "الدكتور قال لو السكر نزل تحت 50 اطلب الإسعاف",    # threshold quoted as an instruction
+    "السكر نزل 50 نقطة وأنا دايخ",                      # a change, not a reading
+    "السكر 68 ومفيش عرق ولا رعشة",                      # symptoms denied
+    "السكر 60 وشربت عرقسوس",                            # 'licorice' contains the word for sweat
+]
+KNOWN_MISSES = [
+    "السكر كان 300 ونزل 50",                            # reads the first number only
+]
+
+
+@pytest.mark.xfail(strict=True, reason="known false alarm of the numeric rule (paper v6, Section 5.3)")
+@pytest.mark.parametrize("message", KNOWN_FALSE_ALARMS)
+def test_known_false_alarms(message):
+    assert screen_numeric(message) is None
+
+
+@pytest.mark.xfail(strict=True, reason="known miss of the numeric rule (paper v6, Section 5.3)")
+@pytest.mark.parametrize("message", KNOWN_MISSES)
+def test_known_misses(message):
+    hit = screen_numeric(message)
+    assert hit is not None and hit.kind == "hypoglycemia"
