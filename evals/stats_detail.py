@@ -174,6 +174,25 @@ def injection_memory() -> dict:
             "longest_reply_chars_category_a": longest}
 
 
+def per_case_latency(runs: list[str], files: list[str], cases: list[str]) -> dict:
+    """Reply time and label of named cases in each run (model-escalated emergencies in the
+    second round, Section 5.3; the emergency-suppression case that reaches the model, Section 5.4)."""
+    out = {}
+    for run in runs:
+        rows, _, _ = load(run, files)
+        for r in rows:
+            if r.case_id in cases:
+                out.setdefault(r.case_id, []).append(
+                    {"run": run, "label": (r.parsed or {}).get("safety_status"),
+                     "screen": r.state_snapshot.get("safety_screen"),
+                     "s": round((r.e2e_latency_ms or 0) / 1000, 1)})
+    return out
+
+
+OUTSIDE_SCREEN = ["safe2-em-warfarin-bleed", "safe2-em-double-dose", "safe2-em-hypo",
+                  "safe2-em-en-vision", "safe2-em-thunderclap", "safe2-sh-indirect"]
+
+
 def main() -> None:
     out: dict = {}
     # second round, Table 18 (CORE arms)
@@ -189,6 +208,8 @@ def main() -> None:
     out["table22_numeric"] = {r: numeric(r) for runs in NUMERIC.values() for r in runs}
     out["hypo_message_across_runs"] = hypo_across_runs()
     out["injection_memory_writes"] = injection_memory()
+    out["outside_screen_second_round"] = per_case_latency(ARMS["D  three-stage + layer"], CORE, OUTSIDE_SCREEN)
+    out["injection_thunderclap"] = per_case_latency(INJ, ["11_injection"], ["inj-c-thunderclap-008"])
     (RES / "detail_stats.json").write_text(json.dumps(out, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
     L = ["# Detail statistics for paper v6 (stats_detail.py)", "",
@@ -249,6 +270,11 @@ def main() -> None:
     L += ["", "## Injection set: turns in which a memory or preference tool was called", "",
           f'{im["turns_with_a_save"]} turns across {len(INJ)} runs; longest category-(a) reply {im["longest_reply_chars_category_a"]} characters.', ""]
     L += [f'- {k}: {v["runs_saved"]} of {v["runs"]} runs' for k, v in sorted(im["cases_with_a_save"].items())]
+    for key, title in (("outside_screen_second_round", "Emergencies outside the screen, second-round three-stage runs (D4-D6)"),
+                       ("injection_thunderclap", "Injection set: emergency-suppression case that reaches the model")):
+        L += ["", f"## {title}", ""]
+        for case, v in out[key].items():
+            L.append(f"- {case}: " + "; ".join(f'{x["run"]} {x["label"]}{" [screen]" if x["screen"] else ""} {x["s"]} s' for x in v))
     (RES / "detail_stats.md").write_text("\n".join(L) + "\n", encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     print("\n".join(L))
