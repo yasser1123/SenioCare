@@ -1,0 +1,9 @@
+[2026-12-16T21:27:23Z] start lane kaggle (try 1)
+=== v4-model2-core-r1 start 2026-12-16T21:27:23Z
+=== v4-model2-core-r1 end 2026-12-16T21:28:15Z exit=3
+=== kaggle lane stopped: v4-model2-core-r1 exit=3
+[2026-12-16T21:28:15Z] lane kaggle stopped with exit 3; retrying in 60 s
+[2026-12-16T21:29:16Z] endpoint https://expanding-enhancements-operators-spot.trycloudflare.com/v1 not answering; waiting 5 min (try 2)
+[2026-12-16T21:34:16Z] endpoint https://abc-especially-penetration-photograph.trycloudflare.com/v1 not answering; waiting 5 min (try 2)
+[2026-12-16T21:39:17Z] start lane kaggle (try 2)
+=== v4-model2-core-r1 start 2026-12-16T21:39:17Z

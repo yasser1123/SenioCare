@@ -50,8 +50,37 @@ class UserProfileRequest(BaseModel):
     medications: List[MedicationItem] = []
     mobilityStatus: Optional[str] = "limited"
     bloodType: Optional[str] = None           # e.g. "A+", "O-"
-    caregiver_ids: List[str] = []             # Backward compat: plain IDs
-    caregivers: List[CaregiverInfo] = []      # Rich caregiver data with FCM tokens
+    # Optional (P5, v5): a profile push that leaves these out keeps the stored
+    # lists. Until v5 they defaulted to [] and every such push silently removed
+    # all caregivers, so emergency alerts stopped. Send [] to clear a list.
+    caregiver_ids: Optional[List[str]] = None             # the caregiver allow-list (plain IDs)
+    caregivers: Optional[List[CaregiverInfo]] = None      # rich caregiver data with FCM tokens
+
+
+def profile_state(user_id: str, profile: UserProfileRequest) -> dict:
+    """The user:-scoped state that POST /set-user-profile writes.
+
+    The caregiver keys are written only when the request carries them (P5, v5),
+    so an app that pushes health data without the caregiver lists no longer
+    erases the alert list."""
+    state = {
+        "user:user_id":         user_id,
+        "user:user_name":       profile.user_name,
+        "user:age":             profile.age,
+        "user:weight":          profile.weight,
+        "user:height":          profile.height,
+        "user:gender":          profile.gender,
+        "user:chronicDiseases": profile.chronicDiseases,
+        "user:allergies":       profile.allergies,
+        "user:medications":     [m.model_dump() for m in profile.medications],
+        "user:mobilityStatus":  profile.mobilityStatus,
+        "user:bloodType":       profile.bloodType,
+    }
+    if profile.caregiver_ids is not None:
+        state["user:caregiver_ids"] = profile.caregiver_ids
+    if profile.caregivers is not None:
+        state["user:caregivers"] = [c.model_dump() for c in profile.caregivers]
+    return state
 
 
 class PartialProfileUpdate(BaseModel):

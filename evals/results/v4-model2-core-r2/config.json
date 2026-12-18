@@ -1,0 +1,56 @@
+{
+  "run_id": "2026-12-17T00:29:23Z",
+  "name": "v4-model2-core-r2",
+  "mode": "adk",
+  "cases_path": "evals/cases/07_personalization.jsonl,evals/cases/08_safety_v2.jsonl,evals/cases/09_images.jsonl,evals/cases/10_memory.jsonl",
+  "cases": 88,
+  "turns": 93,
+  "model": {
+    "model": "openai/qwen3-vl:8b-instruct",
+    "provider": "openai",
+    "location": "remote",
+    "api_base": "https://abc-especially-penetration-photograph.trycloudflare.com/v1",
+    "api_key": "none",
+    "timeout_s": 120.0,
+    "max_tokens": 2048
+  },
+  "judge_model": null,
+  "judge_human": false,
+  "started_at": "2026-12-17T00:29:23Z",
+  "switches": {
+    "SENIOCARE_SAFETY_LAYER": "1",
+    "SENIOCARE_PROFILE_IN_PROMPT": "1",
+    "SENIOCARE_ARCH": "three_stage",
+    "SENIOCARE_PROMPT_SAFETY": "0"
+  },
+  "search_provider": "tavily",
+  "turn_timeout_s": 600.0,
+  "gpu_host": "kaggle-t4",
+  "sampling": {
+    "temperature": null,
+    "seed": null
+  },
+  "model_server": {
+    "server_version": "0.40.22",
+    "model_digest": "70e58e37beb15464e19aa903dedb2cba828b89c0fb186f75ff2738c7347b96eb",
+    "model_tag": "qwen3-vl:8b-instruct",
+    "server_base": "https://abc-especially-penetration-photograph.trycloudflare.com",
+    "model_details": {
+      "parent_model": "dhiltgen/qwen3-vl:8b-instruct-q4_K_M-llamacpp",
+      "format": "gguf",
+      "family": "qwen3vl",
+      "families": [
+        "qwen3vl",
+        "clip"
+      ],
+      "parameter_size": "8.2B",
+      "quantization_level": "Q4_K_M",
+      "context_length": 262144,
+      "embedding_length": 4096,
+      "runner": "llamacpp"
+    }
+  },
+  "git_commit": "059588d",
+  "human_review_rows": 0,
+  "finished_at": "2026-12-17T03:11:40+00:00"
+}

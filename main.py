@@ -12,17 +12,40 @@ Usage:
 import os
 import sys
 import warnings
+from contextlib import asynccontextmanager
+
+import time
 
 import uvicorn
 from dotenv import load_dotenv
+from fastapi import Request
 from google.adk.cli.fast_api import get_fast_api_app
 
-from app.config import SESSION_DB, MEMORY_SERVICE_URI, ALLOWED_ORIGINS, SERVE_WEB_INTERFACE, APP_VERSION
+from seniocare import observability as obs
+
+# Windows consoles default to a legacy code page; the app prints Arabic and the
+# scheduler used to print an emoji, which raised UnicodeEncodeError during
+# startup and aborted the lifespan (docs/FINDINGS.md F-07).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+# JSON logging must be configured before anything else logs.
+obs.configure_logging()
+
+from app.config import SESSION_DB, MEMORY_SERVICE_URI, ALLOWED_ORIGINS, SERVE_WEB_INTERFACE, APP_VERSION, MODEL_INFO
+from app import auth as _auth_cfg
 from app.openapi import make_custom_openapi
-from app.routers import health, sessions, chat_history, user_profile, reports
+from app.routers import health, sessions, chat_history, user_profile, reports, metrics, privacy
 from app.scheduler import setup_scheduler, shutdown_scheduler
 
 load_dotenv(override=True)
+
+# Authentication is on by default (P1, v5): refuse to start in firebase mode
+# without the service-account file; AUTH_MODE=off must be explicit and is loud.
+_auth_cfg.check_startup()
 
 # Suppress Pydantic schema warnings from ADK internals
 warnings.filterwarnings("ignore", message=".*Unable to generate pydantic-core schema.*")
@@ -55,26 +78,85 @@ app.include_router(sessions.router)
 app.include_router(chat_history.router)
 app.include_router(user_profile.router)
 app.include_router(reports.router)
+app.include_router(metrics.router)
+app.include_router(privacy.router)
 
 # =============================================================================
-# LIFECYCLE — Scheduler
+# AUTH — Firebase ID tokens + per-user authorisation on every route (AUDIT C-01)
+# =============================================================================
+from app import auth as _auth  # noqa: E402
+
+app.add_middleware(_auth.AuthMiddleware)
+
+# =============================================================================
+# OBSERVABILITY — trace id + request latency (Point C in docs/INSTRUMENTATION.md)
 # =============================================================================
 
-@app.on_event("startup")
-async def startup_event():
-    """Start the report generation scheduler and Firebase on app boot."""
-    setup_scheduler()
-    # Initialize Firebase for push notifications
+_UNTRACED_PATHS = ("/docs", "/openapi.json", "/redoc", "/static", "/dev-ui", "/favicon.ico")
+
+
+@app.middleware("http")
+async def trace_requests(request: Request, call_next):
+    """Give every request a trace_id (honouring an incoming X-Trace-Id) and record its latency."""
+    trace_id = request.headers.get("x-trace-id") or obs.new_trace_id()
+    token = obs.set_trace_id(trace_id)
+    started = time.perf_counter()
+    status = 500
     try:
-        from app.notifications import init_firebase
-        init_firebase()
-    except Exception as e:
-        print(f"[Startup] Firebase init warning: {e}")
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Trace-Id"] = trace_id
+        return response
+    finally:
+        path = request.url.path
+        if not path.startswith(_UNTRACED_PATHS):
+            obs.emit(
+                "http_request",
+                method=request.method,
+                path=path,
+                status=status,
+                ok=status < 500,
+                latency_ms=round((time.perf_counter() - started) * 1000),
+            )
+        obs.reset_trace_id(token)
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    """Gracefully stop the scheduler."""
-    shutdown_scheduler()
+# =============================================================================
+# LIFECYCLE
+# =============================================================================
+# ADK's get_fast_api_app() installs its own lifespan. Starlette ignores
+# @app.on_event("startup"/"shutdown") handlers whenever a lifespan is set, so
+# the previous handlers here NEVER ran: the scheduler was never started and
+# Firebase was never initialised in the running app (docs/FINDINGS.md F-02).
+# Wrap ADK's lifespan instead of registering event handlers next to it.
+
+_adk_lifespan = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def _lifespan(application):
+    async with _adk_lifespan(application):
+        obs.start_postgres_sink()
+        setup_scheduler()
+        try:
+            from app.notifications import init_firebase
+
+            init_firebase()
+        except Exception as e:  # noqa: BLE001
+            print(f"[Startup] Firebase init warning: {e}")
+        try:
+            yield
+        finally:
+            shutdown_scheduler()
+            obs.stop_postgres_sink()
+            try:
+                from seniocare.data.database import close_pool
+
+                close_pool()
+            except Exception as e:  # noqa: BLE001
+                print(f"[Shutdown] pool close warning: {e}")
+
+
+app.router.lifespan_context = _lifespan
 
 
 # =============================================================================
@@ -116,10 +198,18 @@ if __name__ == "__main__":
     GET  /reports/{{user_id}}          - List user reports
     GET  /reports/{{user_id}}/{{report_id}} - Report detail
     GET  /reports/medical/{{user_id}}   - Medical image reports
+    GET  /consent/{{user_id}}          - Consent state + history (owner only)
+    POST /consent/{{user_id}}          - Grant / withdraw consent (owner only)
+    DELETE /user-data/{{user_id}}      - Delete all my data (owner only)
 
-    GET  /health              - Health check
+    GET  /health              - Public status only (healthy / degraded)
+    GET  /debug/health        - Admin: config + checks (?probe=full to call the model)
+    GET  /metrics/summary     - Latency / tokens / cost / routing, last N hours
     GET  /docs                - Swagger UI
 
+  Model      : {MODEL_INFO['model']}  ({MODEL_INFO['location']})
+  Model URL  : {MODEL_INFO['api_base'] or 'provider default'}
+  Auth       : {_auth_cfg.AUTH_MODE.upper()}{'  <-- OPEN, dev only' if _auth_cfg.AUTH_MODE == 'off' else ''}
   Session DB : {db_label}
   Memory     : {mem_label}
   Scheduler  : Daily 23:00 | Weekly Sun 23:00 | Monthly 1st 23:00

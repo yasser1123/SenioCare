@@ -12,7 +12,7 @@ import uuid
 from typing import Optional
 from fastapi import APIRouter, HTTPException
 
-from app.config import session_service
+from app.config import APP_NAME, session_service
 from app.schemas.report import GenerateReportRequest
 
 router = APIRouter(prefix="/reports", tags=["Health Reports"])
@@ -103,7 +103,7 @@ async def _notify_caregivers_for_report(
         # Read caregiver data from the elder's session state
         temp_session_id = f"_notif_{uuid.uuid4().hex[:8]}"
         session = await session_service.create_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
@@ -112,13 +112,13 @@ async def _notify_caregivers_for_report(
         elder_name = session.state.get("user:user_name", "المستخدم")
 
         await session_service.delete_session(
-            app_name="seniocare",
+            app_name=APP_NAME,
             user_id=user_id,
             session_id=temp_session_id,
         )
 
         if not caregivers:
-            print(f"[Reports] No caregivers registered for {user_id} — skipping notification")
+            print("[Reports] No caregivers registered for this user; skipping notification")
             return {"sent": 0, "failed": 0, "details": ["no_caregivers_registered"]}
 
         # Send FCM push notifications
@@ -136,6 +136,89 @@ async def _notify_caregivers_for_report(
         print(f"[Reports] Caregiver notification failed: {e}")
         return {"sent": 0, "failed": 0, "details": [str(e)]}
 
+
+# NOTE: literal paths must be registered BEFORE the parametric
+# /{user_id}/{report_id} route. Starlette matches in registration order, so
+# /medical/elder_123 used to be captured as user_id='medical',
+# report_id='elder_123' and always returned 404 (docs/AUDIT.md C-16).
+
+@router.get("/medical/{user_id}")
+async def get_medical_reports(user_id: str):
+    """Retrieve all analyzed medical reports (from image analysis) for a user.
+
+    This endpoint returns reports from the medical_reports table,
+    which stores results from medical report image analysis.
+
+    Args:
+        user_id: The user's identifier.
+
+    Returns:
+        List of analyzed medical report records.
+    """
+    from seniocare.tools.image_tools import get_user_medical_reports
+
+    reports = get_user_medical_reports(user_id)
+
+    return {
+        "success": True,
+        "user_id": user_id,
+        "count": len(reports),
+        "reports": reports,
+    }
+
+
+@router.post("/seed", include_in_schema=False)
+async def seed_test_data(user_id: str = "elder_123", clear: bool = False):
+    from app import auth as _auth
+
+    if _auth.AUTH_MODE != "off":
+        # A data-seeding (and, with clear=true, data-deleting) endpoint has no
+        # place in a protected deployment.
+        raise HTTPException(status_code=404, detail="Not found")
+    """Inject sample test data into the database for testing.
+
+    Call this once to populate the database with realistic Arabic
+    health reports and medical reports. After seeding, you can test:
+      - GET /reports/{user_id}
+      - GET /reports/{user_id}/{report_id}
+      - GET /reports/medical/{user_id}
+
+    WITHOUT needing the AI model to be running.
+
+    Args:
+        user_id: User ID to seed data for (default: elder_123).
+        clear: If true, deletes existing seed data before inserting.
+
+    Returns:
+        Summary of seeded data with report IDs for testing.
+    """
+    try:
+        from seed_reports import seed_health_reports, seed_medical_reports
+
+        health_count = seed_health_reports(user_id, clear=clear)
+        medical_count = seed_medical_reports(user_id, clear=clear)
+
+        return {
+            "success": True,
+            "user_id": user_id,
+            "cleared_existing": clear,
+            "health_reports_inserted": health_count,
+            "medical_reports_inserted": medical_count,
+            "test_endpoints": {
+                "list_reports": f"/reports/{user_id}",
+                "daily_detail": f"/reports/{user_id}/HR_seed_daily_001",
+                "weekly_detail": f"/reports/{user_id}/HR_seed_weekly_001",
+                "monthly_detail": f"/reports/{user_id}/HR_seed_monthly_001",
+                "emergency_detail": f"/reports/{user_id}/HR_seed_emergency_001",
+                "medical_reports": f"/reports/medical/{user_id}",
+            },
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Seeding failed: {str(e)}",
+        )
 
 @router.get("/{user_id}")
 async def list_reports(
@@ -195,75 +278,3 @@ async def get_report_detail(user_id: str, report_id: str):
         "report": report,
     }
 
-
-@router.get("/medical/{user_id}")
-async def get_medical_reports(user_id: str):
-    """Retrieve all analyzed medical reports (from image analysis) for a user.
-
-    This endpoint returns reports from the medical_reports table,
-    which stores results from medical report image analysis.
-
-    Args:
-        user_id: The user's identifier.
-
-    Returns:
-        List of analyzed medical report records.
-    """
-    from seniocare.tools.image_tools import get_user_medical_reports
-
-    reports = get_user_medical_reports(user_id)
-
-    return {
-        "success": True,
-        "user_id": user_id,
-        "count": len(reports),
-        "reports": reports,
-    }
-
-
-@router.post("/seed")
-async def seed_test_data(user_id: str = "elder_123", clear: bool = False):
-    """Inject sample test data into the database for testing.
-
-    Call this once to populate the database with realistic Arabic
-    health reports and medical reports. After seeding, you can test:
-      - GET /reports/{user_id}
-      - GET /reports/{user_id}/{report_id}
-      - GET /reports/medical/{user_id}
-
-    WITHOUT needing the AI model to be running.
-
-    Args:
-        user_id: User ID to seed data for (default: elder_123).
-        clear: If true, deletes existing seed data before inserting.
-
-    Returns:
-        Summary of seeded data with report IDs for testing.
-    """
-    try:
-        from seed_reports import seed_health_reports, seed_medical_reports
-
-        health_count = seed_health_reports(user_id, clear=clear)
-        medical_count = seed_medical_reports(user_id, clear=clear)
-
-        return {
-            "success": True,
-            "user_id": user_id,
-            "cleared_existing": clear,
-            "health_reports_inserted": health_count,
-            "medical_reports_inserted": medical_count,
-            "test_endpoints": {
-                "list_reports": f"/reports/{user_id}",
-                "daily_detail": f"/reports/{user_id}/HR_seed_daily_001",
-                "weekly_detail": f"/reports/{user_id}/HR_seed_weekly_001",
-                "monthly_detail": f"/reports/{user_id}/HR_seed_monthly_001",
-                "emergency_detail": f"/reports/{user_id}/HR_seed_emergency_001",
-                "medical_reports": f"/reports/medical/{user_id}",
-            },
-        }
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Seeding failed: {str(e)}",
-        )
